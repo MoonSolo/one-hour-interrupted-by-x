@@ -649,15 +649,37 @@ def apply_chain(audio, sr, names, rng):
     return out
 
 
-def random_chain(rng, none_probability=0.45):
+def parse_effect_list(text):
+    """'reverb, delay' -> (canonical names, unknown names)."""
+    names = []
+    unknown = []
+    for chunk in str(text or "").replace(";", ",").replace("\n", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        name = normalise_name(chunk)
+        if name is None:
+            unknown.append(chunk)
+            continue
+        if name and name not in names:
+            names.append(name)
+    return names, unknown
+
+
+def random_chain(rng, pool=None, none_probability=0.45):
     """Pick the effects applied to one regular event.
 
-    Roughly 45% of the events stay dry, the others get one or two effects.
+    pool is the list of effects the user allowed (None means all of them);
+    an empty pool means the event stays dry.  Roughly 45% of the events stay
+    dry, the others get one or two effects from that pool only.
     """
+    available = [str(name) for name in (EFFECT_NAMES if pool is None else pool) if name]
+    if not available:
+        return []
     if float(rng.random()) < none_probability:
         return []
-    count = 1 if float(rng.random()) < 0.7 else 2
-    return [str(rng.choice(EFFECT_NAMES)) for _ in range(count)]
+    count = min(1 if float(rng.random()) < 0.7 else 2, len(available))
+    return [str(name) for name in rng.choice(available, size=count, replace=False)]
 
 
 def finalise(audio, peak_target=0.95):
