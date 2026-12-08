@@ -28,7 +28,7 @@
 #include "ui.h"
 
 #define APP_W 1120
-#define APP_H 800
+#define APP_H 880
 #define PAD 24
 #define MAX_ENTRIES 512
 #define EFFECT_COUNT 32
@@ -40,7 +40,9 @@
 #define FIELD_OVERRIDES 6
 #define FIELD_IMAGE 7
 #define FIELD_SEED 8
-#define FIELD_LAST FIELD_SEED
+#define FIELD_KEYWORDS 9
+#define FIELD_COLOR 10
+#define FIELD_LAST FIELD_COLOR
 
 /* Must stay in sync with EFFECT_NAMES in src/video/effects.py. */
 static const char *EFFECT_NAMES[EFFECT_COUNT] = {
@@ -62,6 +64,8 @@ typedef struct {
     char specials[512];
     char overrides[512];
     char seed[32];
+    char keywords[512];
+    char color[16];
 } Form;
 
 typedef struct {
@@ -964,6 +968,10 @@ static void start_render(App *app)
     argv[count++] = effects_arg;
     argv[count++] = "--seed";
     argv[count++] = app->form.seed;
+    argv[count++] = "--keywords";
+    argv[count++] = app->form.keywords;
+    argv[count++] = "--text-color";
+    argv[count++] = app->form.color;
     argv[count++] = "--output-dir";
     argv[count++] = app->output_dir;
     argv[count++] = "--gpu";
@@ -1229,6 +1237,21 @@ static void draw_form(App *app)
         }
 
         {
+            /* Thumbnail caption: "interrupted by <keywords>" and the hex colour. */
+            int color_w = 110;
+            SDL_Rect keywords_rect = {label_column, y + 18,
+                                      w - PAD - label_column - color_w - 16, row_h};
+            SDL_Rect color_rect = {keywords_rect.x + keywords_rect.w + 16, y + 18,
+                                   color_w, row_h};
+            draw_field(app, keywords_rect, "THUMBNAIL KEYWORDS", FIELD_KEYWORDS,
+                       app->form.keywords, sizeof(app->form.keywords),
+                       "rain, thunder, footsteps");
+            draw_field(app, color_rect, "TEXT COLOR", FIELD_COLOR,
+                       app->form.color, sizeof(app->form.color), "#ffffff");
+            y += row_h + gap + 18;
+        }
+
+        {
             SDL_Rect specials = {label_column, y + 18, w - PAD - label_column, row_h};
             SDL_Rect overrides = {label_column, y + 18 + row_h + gap + 18, w - PAD - label_column, row_h};
             draw_field(app, specials, "SPECIALS", FIELD_SPECIALS,
@@ -1309,6 +1332,7 @@ int main(int argc, char **argv)
     snprintf(app.form.events, sizeof(app.form.events), "100");
     snprintf(app.form.limit, sizeof(app.form.limit), "1");
     app.form.seed[0] = '\0';
+    snprintf(app.form.color, sizeof(app.form.color), "%s", "#ffffff");
     for (index = 0; index < EFFECT_COUNT; ++index) {
         app.effects[index] = 1;
     }
