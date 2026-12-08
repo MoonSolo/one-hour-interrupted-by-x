@@ -18,6 +18,10 @@ VIDEO_HEIGHT = 1080
 VIDEO_FPS = 30
 IMAGE_BOX = 512
 
+# The first event always lands here; the others are spread over the video.
+MANDATORY_START = 1.0
+RANDOM_FIRST_SECOND = 1.0
+
 # Progress bar layout: each stage owns a slice of the bar.
 P_PREPARE_END = 0.03
 P_MIX_END = 0.55
@@ -46,6 +50,8 @@ class Renderer:
         self.frame_path = None
         self.video_path = None
         self.records = []
+        self.seed = 0
+        self.pool = list(effects.EFFECT_NAMES)
 
     # -- public -------------------------------------------------------------
     def run(self):
@@ -99,7 +105,20 @@ class Renderer:
         if specials:
             rep.debug("[timeline] %d special event(s)" % len(specials))
 
-        rng = np.random.default_rng()
+        self.pool = [str(name) for name in (getattr(self.o, "effects", None) or [])]
+        if self.pool:
+            rep.debug("[effects] %d of %d effect(s) allowed: %s" % (
+                len(self.pool), len(effects.EFFECT_NAMES),
+                ", ".join(self.pool[:8]) + (" ..." if len(self.pool) > 8 else "")))
+        else:
+            rep.warn("[effects] every effect is unchecked, all events will stay dry")
+
+        if getattr(self.o, "seed", None) is None:
+            self.seed = int(np.random.SeedSequence().entropy % 4294967296)
+        else:
+            self.seed = int(self.o.seed)
+        rng = np.random.default_rng(self.seed)
+        rep.debug("[timeline] seed %d (enter it in the seed field to reproduce)" % self.seed)
         plan = timeline.build_plan(sounds, self.o.events, limits, specials, rng, rep)
         if not plan:
             raise RenderError("no event could be planned, check the appearance limits")
@@ -171,7 +190,7 @@ class Renderer:
 
                 chain = list(slot.effects)
                 if not slot.forced:
-                    chain = effects.random_chain(rng)
+                    chain = effects.random_chain(rng, self.pool)
                 try:
                     audio = effects.apply_chain(raw, SAMPLE_RATE, chain, rng)
                 except Exception as error:
@@ -180,7 +199,11 @@ class Renderer:
 
                 audio = effects.finalise(audio)
                 duration = audio.shape[0] / float(SAMPLE_RATE)
-                desired = float(rng.uniform(0.0, max(0.0, self.o.seconds - 1.0)))
+                if index == 1:
+                    desired = MANDATORY_START          # one sound at second 1
+                else:
+                    desired = float(rng.uniform(RANDOM_FIRST_SECOND,
+                                                max(RANDOM_FIRST_SECOND, self.o.seconds)))
                 start = scheduler.place(desired, duration)
                 mix.add(int(round(start * SAMPLE_RATE)), audio)
                 placed += 1
@@ -193,6 +216,7 @@ class Renderer:
                     "end": round(float(start) + float(duration), 3),
                     "effects": list(chain),
                     "special": bool(slot.forced),
+                    "mandatory": bool(index == 1),
                 })
 
                 rep.debug("[mix] %3d/%d %-28s t=%s dur=%.2fs fx=%s" % (
@@ -209,7 +233,7 @@ class Renderer:
         if placed == 0:
             raise RenderError("no event could be decoded from %s" % self.o.folder)
 
-        end = scheduler.prev_end or float(self.o.seconds)
+        end = scheduler.last_end or float(self.o.seconds)
         rep.debug("[mix] %d timestamp(s) pushed to avoid overlap" % scheduler.pushed)
         rep.debug("[mix] last event ends at %s" % format_time(end))
         self._mix = mix
@@ -263,6 +287,10 @@ class Renderer:
         frames = int(round(seconds * SAMPLE_RATE))
         peak = mix.peak(frames)
         gain = 1.0
+        if peak <= 1e-6:
+            rep.warn("[mix] the mixed audio is silent, the video would have no sound")
+        else:
+            rep.debug("[mix] peak %.3f" % peak)
         if peak > 0.99:
             gain = 0.99 / peak
             rep.debug("[mix] master gain %.3f (peak was %.2f)" % (gain, peak))
@@ -310,8 +338,12 @@ class Renderer:
             "actual_seconds": round(float(total), 3),
             "sample_rate": SAMPLE_RATE,
             "channels": CHANNELS,
+            "seed": self.seed,
+            "gap_seconds": timeline.GAP_SECONDS,
+            "mandatory_second": MANDATORY_START,
+            "effects_allowed": list(self.pool),
             "event_count": len(self.records),
-            "events": self.records,
+            "events": sorted(self.records, key=lambda item: item["start"]),
         }
         with open(target, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
