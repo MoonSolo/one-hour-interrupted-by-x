@@ -157,19 +157,38 @@ def build_plan(sounds, count, limits, specials, rng, reporter=None):
 
 
 class QueueScheduler:
-    """Sequential placement with the 1 second collision rule."""
+    """Placement with the 1 second collision rule.
+
+    An event keeps the timestamp it asked for unless it really collides with
+    an event already placed: then it is pushed to one second after the end of
+    that event, and checked again against the others.  Keeping every placed
+    span (instead of only the previous end) is what lets the events spread
+    over the whole video instead of piling up behind the first one.
+    """
 
     def __init__(self, gap=GAP_SECONDS):
         self.gap = float(gap)
-        self.prev_end = None
+        self.spans = []          # sorted (start, end) of the placed events
         self.pushed = 0
+        self.last_end = 0.0
+
+    def _conflict(self, start, end):
+        """End of the first span that is too close to [start, end)."""
+        for other_start, other_end in self.spans:
+            if start < other_end + self.gap and other_start < end + self.gap:
+                return other_end
+        return None
 
     def place(self, desired, duration):
-        start = float(desired)
-        if self.prev_end is not None:
-            limit = self.prev_end + self.gap
-            if start < limit:
-                start = limit
-                self.pushed += 1
-        self.prev_end = start + float(duration)
+        start = max(0.0, float(desired))
+        duration = max(0.0, float(duration))
+        for _ in range(len(self.spans) + 1):
+            clash = self._conflict(start, start + duration)
+            if clash is None:
+                break
+            start = clash + self.gap
+            self.pushed += 1
+        self.spans.append((start, start + duration))
+        self.spans.sort()
+        self.last_end = max(self.last_end, start + duration)
         return start
