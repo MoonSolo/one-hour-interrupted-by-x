@@ -55,6 +55,112 @@ def require_ffmpeg(reporter=None):
     return path
 
 
+# Hardware encoders tried for "use gpu", most common first per platform.
+GPU_ENCODERS_POSIX = ("h264_nvenc", "h264_vaapi", "h264_qsv")
+GPU_ENCODERS_WINDOWS = ("h264_nvenc", "h264_amf", "h264_qsv")
+
+CPU_ENCODER = {
+    "label": "cpu (libx264)",
+    "input_args": [],
+    "filters": "format=yuv420p",
+    "codec_args": [
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+        "-crf", "20", "-g", "300", "-pix_fmt", "yuv420p",
+    ],
+}
+
+
+def encoder_names(ffmpeg):
+    """Return the set of encoder names this ffmpeg build was compiled with."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-encoders"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+    except OSError:
+        return set()
+    names = set()
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("V"):
+            names.add(parts[1])
+    return names
+
+
+def _gpu_plan(name, index):
+    """ffmpeg arguments for one hardware encoder, or None if unknown."""
+    if name == "h264_nvenc":
+        return {
+            "label": "h264_nvenc (gpu %d)" % index,
+            "input_args": [],
+            "filters": "format=yuv420p",
+            "codec_args": [
+                "-c:v", "h264_nvenc", "-gpu", str(index),
+                "-preset", "p5", "-tune", "hq",
+                "-rc", "vbr", "-cq", "20", "-b:v", "0", "-g", "300",
+            ],
+        }
+    if name == "h264_vaapi":
+        device = "/dev/dri/renderD%d" % (128 + index)
+        return {
+            "label": "h264_vaapi (gpu %d, %s)" % (index, device),
+            "input_args": ["-vaapi_device", device],
+            "filters": "format=nv12,hwupload",
+            "codec_args": ["-c:v", "h264_vaapi", "-qp", "20", "-g", "300"],
+        }
+    if name == "h264_qsv":
+        return {
+            "label": "h264_qsv (gpu %d)" % index,
+            "input_args": [],
+            "filters": None,
+            "codec_args": [
+                "-c:v", "h264_qsv", "-preset", "veryfast",
+                "-global_quality", "20", "-g", "300",
+            ],
+        }
+    if name == "h264_amf":
+        return {
+            "label": "h264_amf (gpu %d)" % index,
+            "input_args": [],
+            "filters": None,
+            "codec_args": [
+                "-c:v", "h264_amf", "-quality", "balanced",
+                "-rc", "cqp", "-qp_i", "20", "-qp_p", "20", "-g", "300",
+            ],
+        }
+    return None
+
+
+def video_encoder(ffmpeg, gpu, reporter=None):
+    """Pick the video encoder.
+
+    gpu is None to encode on the cpu, otherwise the device number (0, 1, ...).
+    Returns a dict with input_args, filters and codec_args.
+    """
+    if gpu is None:
+        return CPU_ENCODER
+
+    index = max(0, int(gpu))
+    available = encoder_names(ffmpeg)
+    order = GPU_ENCODERS_WINDOWS if os.name == "nt" else GPU_ENCODERS_POSIX
+    for name in order:
+        if name not in available:
+            continue
+        plan = _gpu_plan(name, index)
+        if plan is None:
+            continue
+        if reporter:
+            reporter.debug("[gpu] asked for gpu %d, using %s" % (index, plan["label"]))
+        return plan
+
+    if reporter:
+        reporter.warn(
+            "[gpu] this ffmpeg has no usable hardware encoder "
+            "(looked for %s); encoding on the cpu" % ", ".join(order)
+        )
+    return CPU_ENCODER
+
+
 def decode(ffmpeg, path, sample_rate, channels):
     """Decode the first audio stream of *path* to interleaved f32le bytes."""
     cmd = [
