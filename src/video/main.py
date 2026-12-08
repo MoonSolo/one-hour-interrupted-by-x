@@ -5,7 +5,7 @@ The SDL2 GUI (bin/video-maker) starts this script and reads its
 @@STATUS / @@DEBUG / @@PROGRESS / @@DONE lines.  It also works standalone:
 
     python3 src/video/main.py --folder sounds/ --image cover.png \
-        --title "One hour interrupted" --length 1h --events 120
+        --title "One hour interrupted" --length 1h --events 120 --gpu 0
 
 Requirements: python3, numpy, and the ffmpeg executable.
 """
@@ -71,6 +71,22 @@ def parse_length(text):
     return value
 
 
+def parse_gpu(text):
+    """'cpu' -> None, '0'/'1'/'auto' -> the device number."""
+    raw = (text or "").strip().lower()
+    if not raw or raw == "cpu":
+        return None
+    if raw == "auto":
+        return 0
+    try:
+        index = int(raw)
+    except ValueError:
+        raise UsageError("--gpu must be 'cpu', 'auto' or a device number, got %r" % text)
+    if index < 0:
+        raise UsageError("--gpu must be at least 0")
+    return index
+
+
 def parse_int(text, name, default, minimum=0):
     raw = (text or "").strip()
     if not raw:
@@ -101,6 +117,8 @@ def build_parser():
                         help="per sound appearance limit, e.g. 'kick.wav=3, hat.wav=0'")
     parser.add_argument("--output-dir", default=None,
                         help="output folder (default: <project>/output)")
+    parser.add_argument("--gpu", default="cpu",
+                        help="'cpu' (default) or a gpu number such as 0 / 1 / auto")
     return parser
 
 
@@ -108,12 +126,14 @@ def run(args, reporter):
     seconds = parse_length(args.length)
     events = parse_int(args.events, "number of events", DEFAULT_EVENTS, minimum=1)
     limit = parse_int(args.limit, "appearance limit", DEFAULT_LIMIT, minimum=0)
+    gpu = parse_gpu(args.gpu)
     output_dir = args.output_dir or os.path.join(project_root(), "output")
 
     reporter.status("[main] title: %s" % (args.title.strip() or "untitled"))
     reporter.debug("[main] folder=%s" % args.folder)
     reporter.debug("[main] image=%s" % args.image)
     reporter.debug("[main] length=%.1fs events=%d limit=%d" % (seconds, events, limit))
+    reporter.debug("[main] encoder=%s" % ("cpu" if gpu is None else "gpu %d" % gpu))
     reporter.debug("[main] output=%s" % output_dir)
 
     options = argparse.Namespace(
@@ -126,6 +146,7 @@ def run(args, reporter):
         specials=args.specials,
         overrides=args.overrides,
         output_dir=output_dir,
+        gpu=gpu,
     )
     return render.Renderer(options, reporter).run()
 
