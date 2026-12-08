@@ -16,3 +16,16 @@ __pycache__/
 
 # sounds
 sounds/
+
+# potential other files
+*.txt
+*.png
+*.jpg
+*.jpeg
+
+*.m4a
+*.mp4
+
+*.mp3
+*.wav
+*.ogg
