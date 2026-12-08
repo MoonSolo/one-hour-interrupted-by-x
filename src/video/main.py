@@ -22,6 +22,7 @@ import effects  # noqa: E402
 import ffmpeg_tools  # noqa: E402
 import protocol  # noqa: E402
 import render  # noqa: E402
+import thumbnail  # noqa: E402
 
 
 class UsageError(RuntimeError):
@@ -156,6 +157,10 @@ def build_parser():
                              "'' for no effect at all (default: all of them)")
     parser.add_argument("--seed", default="",
                         help="random seed; empty means a new seed every run")
+    parser.add_argument("--keywords", default="",
+                        help="thumbnail keywords, drawn as 'interrupted by ...'")
+    parser.add_argument("--text-color", default=thumbnail.DEFAULT_COLOR,
+                        help="thumbnail text colour as hex, e.g. '#ffcc00'")
     return parser
 
 
@@ -166,6 +171,11 @@ def run(args, reporter):
     gpu = parse_gpu(args.gpu)
     pool = parse_effects(args.effects, reporter)
     seed = parse_seed(args.seed)
+    keywords = " ".join((args.keywords or "").split())
+    try:
+        text_color = thumbnail.parse_color(args.text_color)
+    except ValueError as error:
+        raise UsageError(str(error))
     output_dir = args.output_dir or os.path.join(project_root(), "output")
 
     reporter.status("[main] title: %s" % (args.title.strip() or "untitled"))
@@ -175,6 +185,7 @@ def run(args, reporter):
     reporter.debug("[main] encoder=%s" % ("cpu" if gpu is None else "gpu %d" % gpu))
     reporter.debug("[main] effects=%d/%d seed=%s" % (
         len(pool), len(effects.EFFECT_NAMES), "random" if seed is None else seed))
+    reporter.debug("[main] thumbnail keywords=%r colour=%s" % (keywords, text_color))
     reporter.debug("[main] output=%s" % output_dir)
 
     options = argparse.Namespace(
@@ -190,6 +201,8 @@ def run(args, reporter):
         gpu=gpu,
         effects=pool,
         seed=seed,
+        keywords=keywords,
+        text_color=text_color,
     )
     return render.Renderer(options, reporter).run()
 
