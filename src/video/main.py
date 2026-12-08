@@ -18,6 +18,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import effects  # noqa: E402
 import ffmpeg_tools  # noqa: E402
 import protocol  # noqa: E402
 import render  # noqa: E402
@@ -87,6 +88,37 @@ def parse_gpu(text):
     return index
 
 
+def parse_seed(text):
+    """Empty / 'random' -> None (a fresh seed every run), otherwise the seed."""
+    raw = (text or "").strip().lower()
+    if not raw or raw in ("random", "auto", "none", "-1"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise UsageError("--seed must be a whole number, got %r" % text)
+    return value & 0x7FFFFFFF
+
+
+def parse_effects(text, reporter=None):
+    """Return the effects allowed for this run (empty list = no effect)."""
+    if text is None:
+        return list(effects.EFFECT_NAMES)
+    names = []
+    for chunk in re.split(r"[,;\n]", text):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        name = effects.normalise_name(chunk)
+        if name is None:
+            if reporter:
+                reporter.warn("[effects] unknown effect ignored: %s" % chunk)
+            continue
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def parse_int(text, name, default, minimum=0):
     raw = (text or "").strip()
     if not raw:
@@ -119,6 +151,11 @@ def build_parser():
                         help="output folder (default: <project>/output)")
     parser.add_argument("--gpu", default="cpu",
                         help="'cpu' (default) or a gpu number such as 0 / 1 / auto")
+    parser.add_argument("--effects", default=None,
+                        help="comma separated effects picked at random, "
+                             "'' for no effect at all (default: all of them)")
+    parser.add_argument("--seed", default="",
+                        help="random seed; empty means a new seed every run")
     return parser
 
 
@@ -127,6 +164,8 @@ def run(args, reporter):
     events = parse_int(args.events, "number of events", DEFAULT_EVENTS, minimum=1)
     limit = parse_int(args.limit, "appearance limit", DEFAULT_LIMIT, minimum=0)
     gpu = parse_gpu(args.gpu)
+    pool = parse_effects(args.effects, reporter)
+    seed = parse_seed(args.seed)
     output_dir = args.output_dir or os.path.join(project_root(), "output")
 
     reporter.status("[main] title: %s" % (args.title.strip() or "untitled"))
@@ -134,6 +173,8 @@ def run(args, reporter):
     reporter.debug("[main] image=%s" % args.image)
     reporter.debug("[main] length=%.1fs events=%d limit=%d" % (seconds, events, limit))
     reporter.debug("[main] encoder=%s" % ("cpu" if gpu is None else "gpu %d" % gpu))
+    reporter.debug("[main] effects=%d/%d seed=%s" % (
+        len(pool), len(effects.EFFECT_NAMES), "random" if seed is None else seed))
     reporter.debug("[main] output=%s" % output_dir)
 
     options = argparse.Namespace(
@@ -147,6 +188,8 @@ def run(args, reporter):
         overrides=args.overrides,
         output_dir=output_dir,
         gpu=gpu,
+        effects=pool,
+        seed=seed,
     )
     return render.Renderer(options, reporter).run()
 
