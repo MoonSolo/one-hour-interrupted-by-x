@@ -9,3 +9,7 @@ output/*
 # python cache
 __pycache__/
 *.pyc
+
+# windows "downloaded from the internet" markers (Zone.Identifier)
+*:Zone.Identifier
+*.Identifier

@@ -12,10 +12,33 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+/* Create every directory that leads to the log file (mkdir -p, ignoring
+ * failures: the open below reports them properly). */
+static void make_parent_dirs(const char *path)
+{
+    char buffer[1024];
+    size_t index;
+
+    snprintf(buffer, sizeof(buffer), "%s", path);
+    for (index = 1; buffer[index] != '\0'; ++index) {
+        if (buffer[index] == '/' || buffer[index] == '\\') {
+            char saved = buffer[index];
+            buffer[index] = '\0';
+#ifdef _WIN32
+            CreateDirectoryA(buffer, NULL);
+#else
+            mkdir(buffer, 0755);
+#endif
+            buffer[index] = saved;
+        }
+    }
+}
 
 int child_start(Child *child, char *const argv[], const char *logpath,
                 char *error, size_t error_size)
@@ -23,6 +46,7 @@ int child_start(Child *child, char *const argv[], const char *logpath,
     memset(child, 0, sizeof(*child));
     snprintf(child->logpath, sizeof(child->logpath), "%s", logpath);
     child->read_offset = 0;
+    make_parent_dirs(logpath);
 
 #ifdef _WIN32
     {

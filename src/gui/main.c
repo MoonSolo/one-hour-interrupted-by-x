@@ -15,9 +15,11 @@
 #  include <windows.h>
 #else
 #  include <dirent.h>
+#  include <fcntl.h>
 #  include <limits.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #endif
 
@@ -81,6 +83,7 @@ typedef struct {
     char result[1024];
     char carry[8192];
 
+    char root[1024];
     char script[1024];
     char output_dir[1024];
 } App;
@@ -118,11 +121,18 @@ static void make_dir(const char *path)
 #endif
 }
 
+/* out may alias path: everything is measured on a private copy. */
 static void path_dirname(const char *path, char *out, size_t size)
 {
-    const char *slash = strrchr(path, '/');
-    const char *backslash = strrchr(path, '\\');
-    const char *cut = slash;
+    char buffer[1024];
+    const char *slash;
+    const char *backslash;
+    const char *cut;
+
+    snprintf(buffer, sizeof(buffer), "%s", path);
+    slash = strrchr(buffer, '/');
+    backslash = strrchr(buffer, '\\');
+    cut = slash;
     if (backslash != NULL && (cut == NULL || backslash > cut)) {
         cut = backslash;
     }
@@ -130,10 +140,11 @@ static void path_dirname(const char *path, char *out, size_t size)
         snprintf(out, size, ".");
         return;
     }
-    snprintf(out, size, "%.*s", (int)(cut - path), path);
-    if (out[0] == '\0') {
+    if (cut == buffer) {
         snprintf(out, size, "/");
+        return;
     }
+    snprintf(out, size, "%.*s", (int)(cut - buffer), buffer);
 }
 
 static void join_path(char *out, size_t size, const char *left, const char *right)
@@ -233,6 +244,159 @@ static int command_exists(const char *name)
     return 0;
 }
 
+#ifndef _WIN32
+/* Run a graphical picker and copy its stdout into out.
+ * 1 = a path was chosen, 0 = cancelled, -2 = the program is not installed. */
+static int run_picker(const char *program, char *const argv[], char *out, size_t size)
+{
+    int fds[2];
+    pid_t pid;
+    int status = 0;
+    size_t used = 0;
+    char buffer[1200];
+
+    if (!command_exists(program)) {
+        return -2;
+    }
+    if (pipe(fds) != 0) {
+        return -2;
+    }
+    pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -2;
+    }
+    if (pid == 0) {
+        int devnull;
+        close(fds[0]);
+        if (dup2(fds[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        if (fds[1] != STDOUT_FILENO) {
+            close(fds[1]);
+        }
+        devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(program, argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    while (used + 1 < sizeof(buffer)) {
+        ssize_t got = read(fds[0], buffer + used, sizeof(buffer) - 1 - used);
+        if (got <= 0) {
+            break;
+        }
+        used += (size_t)got;
+    }
+    close(fds[0]);
+    waitpid(pid, &status, 0);
+
+    buffer[used] = '\0';
+    while (used > 0) {
+        char last = buffer[used - 1];
+        if (last != '\n' && last != '\r' && last != ' ') {
+            break;
+        }
+        buffer[--used] = '\0';
+    }
+    if (used == 0) {
+        return 0;
+    }
+    snprintf(out, size, "%s", buffer);
+    return 1;
+}
+#endif
+
+/* 1 = chosen, 0 = cancelled, -1 = no file dialog on this system
+ * (the caller then opens the built-in browser). */
+static int native_pick_folder(const char *initial, char *out, size_t size)
+{
+#ifdef _WIN32
+    (void)initial;
+    (void)out;
+    (void)size;
+    return -1;
+#else
+    char start[1024];
+    char start_arg[1200];
+    char *argv[6];
+    int result;
+
+    if (initial != NULL && initial[0] != '\0') {
+        snprintf(start, sizeof(start), "%s", initial);
+    } else if (getenv("HOME") != NULL) {
+        snprintf(start, sizeof(start), "%s", getenv("HOME"));
+    } else {
+        snprintf(start, sizeof(start), ".");
+    }
+
+    argv[0] = (char *)"kdialog";
+    argv[1] = (char *)"--getexistingdirectory";
+    argv[2] = start;
+    argv[3] = NULL;
+    result = run_picker("kdialog", argv, out, size);
+    if (result != -2) {
+        return result;
+    }
+
+    snprintf(start_arg, sizeof(start_arg), "--filename=%s/", start);
+    argv[0] = (char *)"zenity";
+    argv[1] = (char *)"--file-selection";
+    argv[2] = (char *)"--directory";
+    argv[3] = (char *)"--title=Choose the sound folder";
+    argv[4] = start_arg;
+    argv[5] = NULL;
+    result = run_picker("zenity", argv, out, size);
+    return result == -2 ? -1 : result;
+#endif
+}
+
+static int native_pick_file(const char *initial, char *out, size_t size)
+{
+#ifdef _WIN32
+    (void)initial;
+    (void)out;
+    (void)size;
+    return -1;
+#else
+    char start[1024];
+    char start_arg[1200];
+    char *argv[6];
+    int result;
+
+    if (initial != NULL && initial[0] != '\0') {
+        path_dirname(initial, start, sizeof(start));
+    } else if (getenv("HOME") != NULL) {
+        snprintf(start, sizeof(start), "%s", getenv("HOME"));
+    } else {
+        snprintf(start, sizeof(start), ".");
+    }
+
+    snprintf(start_arg, sizeof(start_arg), "--filename=%s/", start);
+    argv[0] = (char *)"zenity";
+    argv[1] = (char *)"--file-selection";
+    argv[2] = (char *)"--title=Choose the image";
+    argv[3] = start_arg;
+    argv[4] = NULL;
+    result = run_picker("zenity", argv, out, size);
+    if (result != -2) {
+        return result;
+    }
+
+    argv[0] = (char *)"kdialog";
+    argv[1] = (char *)"--getopenfilename";
+    argv[2] = start;
+    argv[3] = (char *)"*.png *.jpg *.jpeg *.bmp *.webp *.gif|Images";
+    argv[4] = NULL;
+    result = run_picker("kdialog", argv, out, size);
+    return result == -2 ? -1 : result;
+#endif
+}
+
 static int find_python(char *out, size_t size, int *needs_dash3)
 {
     static const char *candidates[] = {"python3", "python", "py"};
@@ -254,31 +418,65 @@ static int find_python(char *out, size_t size, int *needs_dash3)
     return 0;
 }
 
-static int resolve_script(App *app)
+static int path_is_absolute(const char *path)
 {
-    char exe_dir[1024];
-    char candidate[1200];
-    static const char *relative[] = {
-        "../src/video/main.py",
-        "../../src/video/main.py",
-        "src/video/main.py",
-        "../video/main.py",
-    };
-    size_t index;
+#ifdef _WIN32
+    if (isalpha((unsigned char)path[0]) && path[1] == ':') {
+        return 1;
+    }
+    if (path[0] == '\\' && path[1] == '\\') {
+        return 1;
+    }
+#endif
+    return path[0] == '/';
+}
 
-    executable_dir(exe_dir, sizeof(exe_dir));
-    for (index = 0; index < sizeof(relative) / sizeof(relative[0]); ++index) {
-        snprintf(candidate, sizeof(candidate), "%s/%s", exe_dir, relative[index]);
+static int absolute_path(const char *path, char *out, size_t size)
+{
+    char cwd[1024];
+
+    if (path_is_absolute(path)) {
+        snprintf(out, size, "%s", path);
+        return 1;
+    }
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        return 0;
+    }
+    join_path(out, size, cwd, path);
+    return 1;
+}
+
+/* Locate src/video/main.py by walking up from the executable, then from the
+ * working directory. Fills app->root (the project root) and app->script. */
+static int find_project(App *app)
+{
+    char dir[1024];
+    char parent[1024];
+    char candidate[1200];
+    int level;
+
+    executable_dir(dir, sizeof(dir));
+    for (level = 0; level < 8; ++level) {
+        snprintf(candidate, sizeof(candidate), "%s/src/video/main.py", dir);
         if (path_is_file(candidate)) {
+            snprintf(app->root, sizeof(app->root), "%s", dir);
             snprintf(app->script, sizeof(app->script), "%s", candidate);
             return 1;
         }
-    }
-    for (index = 0; index < sizeof(relative) / sizeof(relative[0]); ++index) {
-        if (path_is_file(relative[index])) {
-            snprintf(app->script, sizeof(app->script), "%s", relative[index]);
-            return 1;
+        path_dirname(dir, parent, sizeof(parent));
+        if (strcmp(parent, dir) == 0) {
+            break;
         }
+        snprintf(dir, sizeof(dir), "%s", parent);
+    }
+
+    if (path_is_file("src/video/main.py") &&
+        absolute_path("src/video/main.py", candidate, sizeof(candidate))) {
+        snprintf(app->script, sizeof(app->script), "%s", candidate);
+        path_dirname(candidate, dir, sizeof(dir));          /* <root>/src/video */
+        path_dirname(dir, parent, sizeof(parent));          /* <root>/src */
+        path_dirname(parent, app->root, sizeof(app->root)); /* <root> */
+        return 1;
     }
     return 0;
 }
@@ -393,6 +591,32 @@ static int extension_is_image(const char *name)
     return equals_ignore_case(dot, ".png") || equals_ignore_case(dot, ".jpg") ||
            equals_ignore_case(dot, ".jpeg") || equals_ignore_case(dot, ".bmp") ||
            equals_ignore_case(dot, ".webp") || equals_ignore_case(dot, ".gif");
+}
+
+static void browser_open(App *app, int mode);
+
+static void request_folder(App *app)
+{
+    char chosen[1200];
+    int picked = native_pick_folder(app->form.folder, chosen, sizeof(chosen));
+
+    if (picked == 1) {
+        snprintf(app->form.folder, sizeof(app->form.folder), "%s", chosen);
+    } else if (picked < 0) {
+        browser_open(app, 0);
+    }
+}
+
+static void request_image(App *app)
+{
+    char chosen[1200];
+    int picked = native_pick_file(app->form.image, chosen, sizeof(chosen));
+
+    if (picked == 1) {
+        snprintf(app->form.image, sizeof(app->form.image), "%s", chosen);
+    } else if (picked < 0) {
+        browser_open(app, 1);
+    }
 }
 
 static void browser_open(App *app, int mode)
@@ -638,7 +862,11 @@ static void start_render(App *app)
         log_add(&app->log, "src/video/main.py was not found next to this executable");
         return;
     }
-    make_dirs(app->output_dir);
+    if (!make_dirs(app->output_dir)) {
+        log_add(&app->log, "cannot create the output folder: %s", app->output_dir);
+        return;
+    }
+    log_add(&app->log, "output folder: %s", app->output_dir);
 
     argv[count++] = python;
     if (needs_dash3) {
@@ -724,7 +952,7 @@ static void draw_form(App *app)
     if (app->form.folder[0] == '\0') {
         SDL_Rect big = {w / 2 - 190, h / 2 - 50, 380, 88};
         if (ui_button(ui, big, "CHOOSE FOLDER", 1)) {
-            browser_open(app, 0);
+            request_folder(app);
         }
         ui_text(ui, w / 2 - 190, h / 2 + 56,
                 "the folder containing the mp3 / wav sounds", ui->dim, ui->font);
@@ -758,7 +986,7 @@ static void draw_form(App *app)
             draw_field(app, image_rect, "IMAGE", FIELD_IMAGE,
                        app->form.image, sizeof(app->form.image), "/path/to/cover.png");
             if (ui_button(ui, browse, "BROWSE", 1)) {
-                browser_open(app, 1);
+                request_image(app);
             }
             y += row_h + gap + 18;
         }
@@ -796,7 +1024,7 @@ static void draw_form(App *app)
         SDL_Rect folder_button = {PAD, button_y, 180, 40};
         SDL_Rect process_button = {w - PAD - 200, button_y, 200, 40};
         if (ui_button(ui, folder_button, "CHOOSE FOLDER", app->running ? 0 : 1)) {
-            browser_open(app, 0);
+            request_folder(app);
         }
         if (ui_button(ui, process_button, app->running ? "PROCESSING..." : "PROCESS",
                       app->running ? 0 : 1)) {
@@ -859,15 +1087,11 @@ int main(int argc, char **argv)
     }
 
     log_init(&app.log, 4000);
-    if (!resolve_script(&app)) {
+    if (!find_project(&app)) {
         log_add(&app.log, "warning: src/video/main.py not found, build from the project");
     } else {
-        char root[1024];
-        char scripts_dir[1024];
-        path_dirname(app.script, scripts_dir, sizeof(scripts_dir));
-        path_dirname(scripts_dir, root, sizeof(root));
-        path_dirname(root, root, sizeof(root));
-        join_path(app.output_dir, sizeof(app.output_dir), root, "output");
+        join_path(app.output_dir, sizeof(app.output_dir), app.root, "output");
+        log_add(&app.log, "project: %s", app.root);
         log_add(&app.log, "pipeline: %s", app.script);
     }
     if (app.output_dir[0] == '\0') {
