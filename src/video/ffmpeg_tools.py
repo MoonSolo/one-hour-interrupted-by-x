@@ -233,7 +233,8 @@ def _read_progress(proc, total_seconds, on_progress, reporter, tail):
                        total_seconds, on_progress, reporter, tail)
 
 
-def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None):
+def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None,
+        cwd=None):
     """Run ffmpeg with '-progress pipe:1' and stream its progress.
 
     Args:
@@ -241,6 +242,8 @@ def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None):
         total_seconds: expected output duration, used to turn the timer into
             a fraction.
         on_progress: callable(fraction) called during the run.
+        cwd: working directory, used by the thumbnail to pass textfile= names
+            without any path escaping.
     """
     cmd = [
         ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
@@ -255,6 +258,7 @@ def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=0,
+        cwd=cwd,
     )
     tail = []
     _read_progress(proc, total_seconds, on_progress, reporter, tail)
