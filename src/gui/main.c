@@ -1,0 +1,1007 @@
+/* main.c - video maker GUI (SDL2 + SDL2_ttf).
+ *
+ * The window collects the metadata, then starts the python pipeline in
+ * src/video/main.py and mirrors its @@STATUS / @@DEBUG / @@PROGRESS lines in
+ * the debug panel and in the terminal that launched this program.
+ */
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#  include <direct.h>
+#  include <windows.h>
+#else
+#  include <dirent.h>
+#  include <limits.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <unistd.h>
+#endif
+
+#include "spawn.h"
+#include "ui.h"
+
+#define APP_W 1120
+#define APP_H 800
+#define PAD 24
+#define MAX_ENTRIES 512
+#define FIELD_TITLE 1
+#define FIELD_LENGTH 2
+#define FIELD_EVENTS 3
+#define FIELD_LIMIT 4
+#define FIELD_SPECIALS 5
+#define FIELD_OVERRIDES 6
+#define FIELD_IMAGE 7
+#define FIELD_LAST FIELD_IMAGE
+
+typedef struct {
+    char folder[1024];
+    char image[1024];
+    char title[256];
+    char length[32];
+    char events[16];
+    char limit[16];
+    char specials[512];
+    char overrides[512];
+} Form;
+
+typedef struct {
+    char names[MAX_ENTRIES][256];
+    int is_dir[MAX_ENTRIES];
+    int count;
+} Listing;
+
+typedef struct {
+    int active;
+    int mode; /* 0 = sound folder, 1 = image file */
+    char dir[1024];
+    Listing list;
+    int selected;
+    int scroll;
+} Browser;
+
+typedef struct {
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    Ui ui;
+    Form form;
+    Browser browser;
+    Log log;
+    int log_scroll;
+    int focus;
+
+    Child child;
+    int running;
+    int had_error;
+    float progress;
+    char progress_label[256];
+    char result[1024];
+    char carry[8192];
+
+    char script[1024];
+    char output_dir[1024];
+} App;
+
+/* ----------------------------------------------------------- file utils -- */
+
+static int path_is_dir(const char *path)
+{
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+static int path_is_file(const char *path)
+{
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode);
+#endif
+}
+
+static void make_dir(const char *path)
+{
+#ifdef _WIN32
+    _mkdir(path);
+#else
+    mkdir(path, 0755);
+#endif
+}
+
+static void path_dirname(const char *path, char *out, size_t size)
+{
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *cut = slash;
+    if (backslash != NULL && (cut == NULL || backslash > cut)) {
+        cut = backslash;
+    }
+    if (cut == NULL) {
+        snprintf(out, size, ".");
+        return;
+    }
+    snprintf(out, size, "%.*s", (int)(cut - path), path);
+    if (out[0] == '\0') {
+        snprintf(out, size, "/");
+    }
+}
+
+static void join_path(char *out, size_t size, const char *left, const char *right)
+{
+    size_t length = strlen(left);
+    if (length > 0 && (left[length - 1] == '/' || left[length - 1] == '\\')) {
+        snprintf(out, size, "%s%s", left, right);
+    } else {
+        snprintf(out, size, "%s/%s", left, right);
+    }
+}
+
+static int make_dirs(const char *path)
+{
+    char buffer[1024];
+    size_t index;
+    snprintf(buffer, sizeof(buffer), "%s", path);
+    for (index = 1; index < strlen(buffer); ++index) {
+        if (buffer[index] == '/' || buffer[index] == '\\') {
+            char saved = buffer[index];
+            buffer[index] = '\0';
+            if (buffer[0] != '\0' && !path_is_dir(buffer)) {
+                make_dir(buffer);
+            }
+            buffer[index] = saved;
+        }
+    }
+    if (!path_is_dir(buffer)) {
+        make_dir(buffer);
+    }
+    return path_is_dir(path);
+}
+
+static void executable_dir(char *out, size_t size)
+{
+#ifdef _WIN32
+    char buffer[1024];
+    DWORD got = GetModuleFileNameA(NULL, buffer, (DWORD)sizeof(buffer));
+    buffer[got < sizeof(buffer) ? got : sizeof(buffer) - 1] = '\0';
+    path_dirname(buffer, out, size);
+#else
+    char buffer[PATH_MAX];
+    ssize_t got = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (got <= 0) {
+        if (getcwd(buffer, sizeof(buffer)) == NULL) {
+            snprintf(out, size, ".");
+            return;
+        }
+        got = (ssize_t)strlen(buffer);
+    }
+    buffer[got] = '\0';
+    path_dirname(buffer, out, size);
+#endif
+}
+
+static int command_exists(const char *name)
+{
+    const char *path_env;
+    const char *cursor;
+    char candidate[1200];
+
+    if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL) {
+        return path_is_file(name);
+    }
+    path_env = getenv("PATH");
+    if (path_env == NULL) {
+        return 0;
+    }
+    cursor = path_env;
+    while (*cursor != '\0') {
+        const char *separator = strchr(cursor, ':');
+        size_t length;
+#ifdef _WIN32
+        separator = strchr(cursor, ';');
+#endif
+        length = separator != NULL ? (size_t)(separator - cursor) : strlen(cursor);
+        if (length > 0 && length < sizeof(candidate) - 32) {
+            snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length, cursor, name);
+#ifdef _WIN32
+            {
+                char with_ext[1200];
+                snprintf(with_ext, sizeof(with_ext), "%s.exe", candidate);
+                if (path_is_file(with_ext)) {
+                    return 1;
+                }
+            }
+#endif
+            if (path_is_file(candidate)) {
+                return 1;
+            }
+        }
+        if (separator == NULL) {
+            break;
+        }
+        cursor = separator + 1;
+    }
+    return 0;
+}
+
+static int find_python(char *out, size_t size, int *needs_dash3)
+{
+    static const char *candidates[] = {"python3", "python", "py"};
+    const char *env = getenv("VIDEO_MAKER_PYTHON");
+    size_t index;
+
+    if (env != NULL && env[0] != '\0') {
+        snprintf(out, size, "%s", env);
+        *needs_dash3 = 0;
+        return 1;
+    }
+    for (index = 0; index < sizeof(candidates) / sizeof(candidates[0]); ++index) {
+        if (command_exists(candidates[index])) {
+            snprintf(out, size, "%s", candidates[index]);
+            *needs_dash3 = (strcmp(candidates[index], "py") == 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int resolve_script(App *app)
+{
+    char exe_dir[1024];
+    char candidate[1200];
+    static const char *relative[] = {
+        "../src/video/main.py",
+        "../../src/video/main.py",
+        "src/video/main.py",
+        "../video/main.py",
+    };
+    size_t index;
+
+    executable_dir(exe_dir, sizeof(exe_dir));
+    for (index = 0; index < sizeof(relative) / sizeof(relative[0]); ++index) {
+        snprintf(candidate, sizeof(candidate), "%s/%s", exe_dir, relative[index]);
+        if (path_is_file(candidate)) {
+            snprintf(app->script, sizeof(app->script), "%s", candidate);
+            return 1;
+        }
+    }
+    for (index = 0; index < sizeof(relative) / sizeof(relative[0]); ++index) {
+        if (path_is_file(relative[index])) {
+            snprintf(app->script, sizeof(app->script), "%s", relative[index]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------- browser -- */
+
+static void list_directory(const char *path, Listing *out)
+{
+    out->count = 0;
+#ifdef _WIN32
+    {
+        char pattern[1200];
+        WIN32_FIND_DATAA data;
+        HANDLE handle;
+        snprintf(pattern, sizeof(pattern), "%s/*", path);
+        handle = FindFirstFileA(pattern, &data);
+        if (handle != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0) {
+                    continue;
+                }
+                if (data.cFileName[0] == '.') {
+                    continue;
+                }
+                if (out->count < MAX_ENTRIES) {
+                    snprintf(out->names[out->count], sizeof(out->names[0]), "%s", data.cFileName);
+                    out->is_dir[out->count] = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+                    out->count += 1;
+                }
+            } while (FindNextFileA(handle, &data));
+            FindClose(handle);
+        }
+    }
+#else
+    {
+        DIR *directory = opendir(path);
+        struct dirent *entry;
+        if (directory == NULL) {
+            return;
+        }
+        while ((entry = readdir(directory)) != NULL && out->count < MAX_ENTRIES) {
+            char full[1400];
+            if (entry->d_name[0] == '.' && strcmp(entry->d_name, "..") != 0) {
+                continue;
+            }
+            if (strcmp(entry->d_name, ".") == 0) {
+                continue;
+            }
+            snprintf(full, sizeof(full), "%s/%s", path, entry->d_name);
+            snprintf(out->names[out->count], sizeof(out->names[0]), "%s", entry->d_name);
+            out->is_dir[out->count] = path_is_dir(full) ? 1 : 0;
+            out->count += 1;
+        }
+        closedir(directory);
+    }
+#endif
+}
+
+static void browser_load(Browser *browser)
+{
+    list_directory(browser->dir, &browser->list);
+    /* sort: directories first, then alphabetical (simple insertion sort) */
+    {
+        int i;
+        for (i = 1; i < browser->list.count; ++i) {
+            char name[256];
+            int is_dir = browser->list.is_dir[i];
+            int j = i - 1;
+            snprintf(name, sizeof(name), "%s", browser->list.names[i]);
+            while (j >= 0) {
+                int before;
+                if (browser->list.is_dir[j] != is_dir) {
+                    before = browser->list.is_dir[j] > is_dir;
+                } else {
+                    before = strcmp(browser->list.names[j], name) > 0;
+                }
+                if (!before) {
+                    break;
+                }
+                snprintf(browser->list.names[j + 1], sizeof(browser->list.names[0]), "%s",
+                         browser->list.names[j]);
+                browser->list.is_dir[j + 1] = browser->list.is_dir[j];
+                j -= 1;
+            }
+            snprintf(browser->list.names[j + 1], sizeof(browser->list.names[0]), "%s", name);
+            browser->list.is_dir[j + 1] = is_dir;
+        }
+    }
+    if (browser->selected >= browser->list.count) {
+        browser->selected = -1;
+    }
+}
+
+static int equals_ignore_case(const char *left, const char *right)
+{
+    while (*left != '\0' && *right != '\0') {
+        if (tolower((unsigned char)*left) != tolower((unsigned char)*right)) {
+            return 0;
+        }
+        left += 1;
+        right += 1;
+    }
+    return *left == *right;
+}
+
+static int extension_is_image(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) {
+        return 0;
+    }
+    return equals_ignore_case(dot, ".png") || equals_ignore_case(dot, ".jpg") ||
+           equals_ignore_case(dot, ".jpeg") || equals_ignore_case(dot, ".bmp") ||
+           equals_ignore_case(dot, ".webp") || equals_ignore_case(dot, ".gif");
+}
+
+static void browser_open(App *app, int mode)
+{
+    Browser *browser = &app->browser;
+    char base[1024];
+
+    browser->mode = mode;
+    browser->active = 1;
+    browser->selected = -1;
+    browser->scroll = 0;
+
+    if (mode == 0 && app->form.folder[0] != '\0') {
+        snprintf(base, sizeof(base), "%s", app->form.folder);
+    } else if (mode == 1 && app->form.image[0] != '\0') {
+        path_dirname(app->form.image, base, sizeof(base));
+    } else if (app->form.folder[0] != '\0') {
+        snprintf(base, sizeof(base), "%s", app->form.folder);
+    } else {
+        const char *home = getenv("HOME");
+        if (home == NULL) {
+            home = getenv("USERPROFILE");
+        }
+        snprintf(base, sizeof(base), "%s", home != NULL ? home : ".");
+    }
+    snprintf(browser->dir, sizeof(browser->dir), "%s", base);
+    browser_load(browser);
+}
+
+static void draw_browser(App *app)
+{
+    Ui *ui = &app->ui;
+    Browser *browser = &app->browser;
+    int w = ui->w;
+    int h = ui->h;
+    int row_h = 26;
+    int list_y = 96;
+    int list_h = h - list_y - 96;
+    int visible = list_h / row_h;
+    int index;
+    SDL_Rect list_rect = {PAD, list_y, w - 2 * PAD, list_h};
+    SDL_Rect previous;
+    SDL_bool had_clip;
+
+    ui_text(ui, PAD, 26, browser->mode == 0 ? "CHOOSE A SOUND FOLDER" : "CHOOSE AN IMAGE",
+            ui->text_col, ui->font_bold);
+    ui_text_in(ui, (SDL_Rect){PAD, 58, w - 2 * PAD, 22}, browser->dir, ui->dim, ui->font);
+
+    ui_fill(ui, list_rect, ui->panel);
+    ui_frame(ui, list_rect, ui->border);
+
+    if (ui->wheel != 0 && ui_hit(ui, list_rect)) {
+        browser->scroll -= ui->wheel * 3;
+    }
+    if (browser->scroll < 0) {
+        browser->scroll = 0;
+    }
+    if (browser->scroll > browser->list.count - 1) {
+        browser->scroll = browser->list.count > 0 ? browser->list.count - 1 : 0;
+    }
+    if (visible < 1) {
+        visible = 1;
+    }
+
+    SDL_RenderGetClipRect(ui->ren, &previous);
+    had_clip = (previous.w > 0 && previous.h > 0) ? SDL_TRUE : SDL_FALSE;
+    SDL_RenderSetClipRect(ui->ren, &list_rect);
+
+    for (index = 0; index < browser->list.count && index < visible; ++index) {
+        int item = index + browser->scroll;
+        SDL_Rect row = {list_rect.x + 2, list_rect.y + 2 + index * row_h, list_rect.w - 4, row_h};
+        char label[300];
+        if (item >= browser->list.count) {
+            break;
+        }
+        if (item == browser->selected) {
+            ui_fill(ui, row, ui->accent_dim);
+        } else if (ui_hit(ui, row)) {
+            ui_fill(ui, row, ui->panel_alt);
+        }
+        snprintf(label, sizeof(label), "%s%s",
+                 browser->list.is_dir[item] ? "[ ] " : "    ", browser->list.names[item]);
+        ui_text_in(ui, (SDL_Rect){row.x + 8, row.y, row.w - 16, row.h},
+                   label, browser->list.is_dir[item] ? ui->accent : ui->text_col, ui->font);
+        if (ui->mouse_pressed && ui_hit(ui, row)) {
+            char full[1400];
+            join_path(full, sizeof(full), browser->dir, browser->list.names[item]);
+            if (browser->list.is_dir[item]) {
+                snprintf(browser->dir, sizeof(browser->dir), "%s", full);
+                browser->selected = -1;
+                browser->scroll = 0;
+                browser_load(browser);
+            } else {
+                browser->selected = item;
+            }
+        }
+    }
+
+    SDL_RenderSetClipRect(ui->ren, had_clip ? &previous : NULL);
+
+    {
+        SDL_Rect up = {PAD, h - 70, 120, 40};
+        SDL_Rect cancel = {w - PAD - 130 - 140, h - 70, 130, 40};
+        SDL_Rect confirm = {w - PAD - 140, h - 70, 140, 40};
+
+        if (ui_button(ui, up, "UP", 1)) {
+            char parent[1024];
+            path_dirname(browser->dir, parent, sizeof(parent));
+            snprintf(browser->dir, sizeof(browser->dir), "%s", parent);
+            browser->selected = -1;
+            browser->scroll = 0;
+            browser_load(browser);
+        }
+        if (ui_button(ui, cancel, "CANCEL", 1)) {
+            browser->active = 0;
+        }
+        if (browser->mode == 0) {
+            if (ui_button(ui, confirm, "USE THIS FOLDER", 1)) {
+                snprintf(app->form.folder, sizeof(app->form.folder), "%s", browser->dir);
+                browser->active = 0;
+            }
+        } else {
+            char chosen[1400];
+            int valid = 0;
+            if (browser->selected >= 0 && browser->selected < browser->list.count &&
+                !browser->list.is_dir[browser->selected] &&
+                extension_is_image(browser->list.names[browser->selected])) {
+                join_path(chosen, sizeof(chosen), browser->dir, browser->list.names[browser->selected]);
+                valid = 1;
+            }
+            if (ui_button(ui, confirm, "CHOOSE IMAGE", valid)) {
+                snprintf(app->form.image, sizeof(app->form.image), "%s", chosen);
+                browser->active = 0;
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------- process -- */
+
+static void consume_line(App *app, char *line)
+{
+    char *tag;
+    char *payload;
+
+    printf("%s\n", line);
+    fflush(stdout);
+
+    if (strncmp(line, "@@", 2) != 0) {
+        log_add(&app->log, "%s", line);
+        return;
+    }
+    tag = line + 2;
+    payload = strchr(tag, ' ');
+    if (payload != NULL) {
+        *payload = '\0';
+        payload += 1;
+    } else {
+        payload = tag + strlen(tag);
+    }
+    if (strcmp(tag, "PROGRESS") == 0) {
+        float value = 0.0f;
+        char label[200];
+        label[0] = '\0';
+        sscanf(payload, "%f %199[^\n]", &value, label);
+        app->progress = value;
+        snprintf(app->progress_label, sizeof(app->progress_label), "%s", label);
+    } else if (strcmp(tag, "STATUS") == 0) {
+        log_add(&app->log, "%s", payload);
+    } else if (strcmp(tag, "DEBUG") == 0) {
+        log_add(&app->log, "%s", payload);
+    } else if (strcmp(tag, "WARN") == 0) {
+        log_add(&app->log, "warning: %s", payload);
+    } else if (strcmp(tag, "ERROR") == 0) {
+        log_add(&app->log, "ERROR: %s", payload);
+        app->had_error = 1;
+    } else if (strcmp(tag, "DONE") == 0) {
+        snprintf(app->result, sizeof(app->result), "%s", payload);
+        log_add(&app->log, "output: %s", payload);
+    } else {
+        log_add(&app->log, "%s", line);
+    }
+}
+
+static void pump_child(App *app)
+{
+    char buffer[8192];
+    int got;
+
+    while ((got = child_read_available(&app->child, buffer, sizeof(buffer) - 1)) > 0) {
+        size_t carry_len = strlen(app->carry);
+        buffer[got] = '\0';
+        if (carry_len + (size_t)got >= sizeof(app->carry) - 1) {
+            app->carry[0] = '\0';
+            carry_len = 0;
+        }
+        memcpy(app->carry + carry_len, buffer, (size_t)got + 1);
+        for (;;) {
+            char *newline = strchr(app->carry, '\n');
+            if (newline == NULL) {
+                break;
+            }
+            *newline = '\0';
+            consume_line(app, app->carry);
+            memmove(app->carry, newline + 1, strlen(newline + 1) + 1);
+        }
+    }
+}
+
+static void flush_carry(App *app)
+{
+    if (app->carry[0] != '\0') {
+        consume_line(app, app->carry);
+        app->carry[0] = '\0';
+    }
+}
+
+static void start_render(App *app)
+{
+    char error[512];
+    char log_path[1200];
+    char python[1024];
+    char *argv[40];
+    int count = 0;
+    int needs_dash3 = 0;
+
+    if (app->running) {
+        return;
+    }
+    if (app->form.folder[0] == '\0') {
+        log_add(&app->log, "choose a sound folder first");
+        return;
+    }
+    if (app->form.image[0] == '\0') {
+        log_add(&app->log, "choose an image first");
+        return;
+    }
+    if (!find_python(python, sizeof(python), &needs_dash3)) {
+        log_add(&app->log, "python3 was not found in PATH");
+        return;
+    }
+    if (app->script[0] == '\0') {
+        log_add(&app->log, "src/video/main.py was not found next to this executable");
+        return;
+    }
+    make_dirs(app->output_dir);
+
+    argv[count++] = python;
+    if (needs_dash3) {
+        argv[count++] = "-3";
+    }
+    argv[count++] = app->script;
+    argv[count++] = "--folder";
+    argv[count++] = app->form.folder;
+    argv[count++] = "--image";
+    argv[count++] = app->form.image;
+    argv[count++] = "--title";
+    argv[count++] = app->form.title;
+    argv[count++] = "--length";
+    argv[count++] = app->form.length;
+    argv[count++] = "--events";
+    argv[count++] = app->form.events;
+    argv[count++] = "--limit";
+    argv[count++] = app->form.limit;
+    argv[count++] = "--specials";
+    argv[count++] = app->form.specials;
+    argv[count++] = "--overrides";
+    argv[count++] = app->form.overrides;
+    argv[count++] = "--output-dir";
+    argv[count++] = app->output_dir;
+    argv[count] = NULL;
+
+    join_path(log_path, sizeof(log_path), app->output_dir, ".pipeline.log");
+    app->carry[0] = '\0';
+    app->progress = 0.0f;
+    app->progress_label[0] = '\0';
+    app->result[0] = '\0';
+    app->had_error = 0;
+    app->log_scroll = 0;
+
+    if (child_start(&app->child, argv, log_path, error, sizeof(error)) != 0) {
+        log_add(&app->log, "cannot start the pipeline: %s", error);
+        return;
+    }
+    app->running = 1;
+    log_add(&app->log, "--- pipeline started ---");
+}
+
+/* ----------------------------------------------------------------- form -- */
+
+static void draw_field(App *app, SDL_Rect rect, const char *label, int id,
+                       char *buffer, size_t capacity, const char *placeholder)
+{
+    Ui *ui = &app->ui;
+    int line_h = ui_line_h(ui->font);
+    int entered = ui_text_input(ui, id, rect, buffer, capacity, &app->focus, placeholder);
+    ui_text(ui, rect.x, rect.y - line_h - 4, label, ui->dim, ui->font);
+    if (entered) {
+        start_render(app);
+    }
+}
+
+static void draw_form(App *app)
+{
+    Ui *ui = &app->ui;
+    int w = ui->w;
+    int h = ui->h;
+    int row_h = 34;
+    int gap = 22;
+    int y = 24;
+    int button_y = h - PAD - 40;
+    int bar_y = button_y - 30;
+    int log_top;
+
+    ui_text(ui, PAD, y, "VIDEO MAKER", ui->text_col, ui->font_bold);
+    y += 30;
+
+    {
+        char folder_text[1200];
+        if (app->form.folder[0] != '\0') {
+            snprintf(folder_text, sizeof(folder_text), "sounds: %s", app->form.folder);
+        } else {
+            snprintf(folder_text, sizeof(folder_text), "no sound folder selected");
+        }
+        ui_text_in(ui, (SDL_Rect){PAD, y, w - 2 * PAD, 20}, folder_text, ui->dim, ui->font);
+        y += 34;
+    }
+
+    if (app->form.folder[0] == '\0') {
+        SDL_Rect big = {w / 2 - 190, h / 2 - 50, 380, 88};
+        if (ui_button(ui, big, "CHOOSE FOLDER", 1)) {
+            browser_open(app, 0);
+        }
+        ui_text(ui, w / 2 - 190, h / 2 + 56,
+                "the folder containing the mp3 / wav sounds", ui->dim, ui->font);
+    } else {
+        int label_column = PAD + 140;
+        SDL_Rect title_rect = {label_column, y + 18, w - PAD - label_column, row_h};
+
+        draw_field(app, title_rect, "TITLE", FIELD_TITLE,
+                   app->form.title, sizeof(app->form.title), "untitled");
+        y += row_h + gap + 18;
+
+        {
+            SDL_Rect length_rect = {label_column, y + 18, 120, row_h};
+            SDL_Rect events_rect = {label_column + 120 + 120, y + 18, 90, row_h};
+            SDL_Rect limit_rect = {label_column + 120 + 120 + 90 + 120, y + 18, 80, row_h};
+
+            draw_field(app, length_rect, "LENGTH", FIELD_LENGTH,
+                       app->form.length, sizeof(app->form.length), "1h");
+            draw_field(app, events_rect, "EVENTS", FIELD_EVENTS,
+                       app->form.events, sizeof(app->form.events), "100");
+            draw_field(app, limit_rect, "LIMIT", FIELD_LIMIT,
+                       app->form.limit, sizeof(app->form.limit), "1");
+            y += row_h + gap + 18;
+        }
+
+        {
+            int image_column = label_column;
+            int browse_w = 110;
+            SDL_Rect image_rect = {image_column, y + 18, w - PAD - image_column - browse_w - 8, row_h};
+            SDL_Rect browse = {image_rect.x + image_rect.w + 8, y + 18, browse_w, row_h};
+            draw_field(app, image_rect, "IMAGE", FIELD_IMAGE,
+                       app->form.image, sizeof(app->form.image), "/path/to/cover.png");
+            if (ui_button(ui, browse, "BROWSE", 1)) {
+                browser_open(app, 1);
+            }
+            y += row_h + gap + 18;
+        }
+
+        {
+            SDL_Rect specials = {label_column, y + 18, w - PAD - label_column, row_h};
+            SDL_Rect overrides = {label_column, y + 18 + row_h + gap + 18, w - PAD - label_column, row_h};
+            draw_field(app, specials, "SPECIALS", FIELD_SPECIALS,
+                       app->form.specials, sizeof(app->form.specials),
+                       "boom.wav=reverb, click.wav=none");
+            draw_field(app, overrides, "OVERRIDES", FIELD_OVERRIDES,
+                       app->form.overrides, sizeof(app->form.overrides),
+                       "kick.wav=3, hat.wav=0");
+            y += 2 * (row_h + gap + 18);
+        }
+
+        ui_text(ui, PAD, y, "effects are picked at random among the 32 available", ui->dim, ui->font);
+        y += 26;
+    }
+
+    log_top = y;
+    if (button_y - 70 - log_top > 60) {
+        SDL_Rect log_rect = {PAD, log_top, w - 2 * PAD, button_y - 70 - log_top};
+        ui_log_view(ui, log_rect, &app->log, &app->log_scroll);
+    }
+
+    ui_text(ui, PAD, bar_y - 22, app->progress_label[0] != '\0' ? app->progress_label : "idle",
+            ui->dim, ui->font);
+    {
+        SDL_Rect bar = {PAD, bar_y, w - 2 * PAD, 14};
+        ui_progress(ui, bar, app->progress, NULL);
+    }
+
+    {
+        SDL_Rect folder_button = {PAD, button_y, 180, 40};
+        SDL_Rect process_button = {w - PAD - 200, button_y, 200, 40};
+        if (ui_button(ui, folder_button, "CHOOSE FOLDER", app->running ? 0 : 1)) {
+            browser_open(app, 0);
+        }
+        if (ui_button(ui, process_button, app->running ? "PROCESSING..." : "PROCESS",
+                      app->running ? 0 : 1)) {
+            start_render(app);
+        }
+    }
+}
+
+/* ----------------------------------------------------------------- main -- */
+
+int main(int argc, char **argv)
+{
+    App app;
+    int running = 1;
+    const char *clipboard = NULL;
+    (void)argc;
+    (void)argv;
+
+    memset(&app, 0, sizeof(app));
+    snprintf(app.form.length, sizeof(app.form.length), "1h");
+    snprintf(app.form.events, sizeof(app.form.events), "100");
+    snprintf(app.form.limit, sizeof(app.form.limit), "1");
+    app.focus = -1;
+    app.browser.selected = -1;
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    if (TTF_Init() != 0) {
+        fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    app.window = SDL_CreateWindow("Video Maker",
+                                  SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                  APP_W, APP_H,
+                                  SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (app.window == NULL) {
+        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+    app.renderer = SDL_CreateRenderer(app.window, -1,
+                                      SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (app.renderer == NULL) {
+        app.renderer = SDL_CreateRenderer(app.window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (app.renderer == NULL) {
+        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+    if (ui_init(&app.ui, app.renderer) != 0) {
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    log_init(&app.log, 4000);
+    if (!resolve_script(&app)) {
+        log_add(&app.log, "warning: src/video/main.py not found, build from the project");
+    } else {
+        char root[1024];
+        char scripts_dir[1024];
+        path_dirname(app.script, scripts_dir, sizeof(scripts_dir));
+        path_dirname(scripts_dir, root, sizeof(root));
+        path_dirname(root, root, sizeof(root));
+        join_path(app.output_dir, sizeof(app.output_dir), root, "output");
+        log_add(&app.log, "pipeline: %s", app.script);
+    }
+    if (app.output_dir[0] == '\0') {
+        snprintf(app.output_dir, sizeof(app.output_dir), "output");
+    }
+
+    while (running) {
+        SDL_Event event;
+        SDL_Rect size;
+        SDL_GetRendererOutputSize(app.renderer, &size.w, &size.h);
+        ui_resize(&app.ui, size.w, size.h);
+
+        ui_begin(&app.ui);
+        clipboard = NULL;
+        while (SDL_PollEvent(&event)) {
+            switch (event.type) {
+            case SDL_QUIT:
+                running = 0;
+                break;
+            case SDL_WINDOWEVENT:
+                if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                    int width = 0;
+                    int height = 0;
+                    SDL_GetRendererOutputSize(app.renderer, &width, &height);
+                    ui_resize(&app.ui, width, height);
+                }
+                break;
+            case SDL_MOUSEMOTION:
+                app.ui.mouse_x = event.motion.x;
+                app.ui.mouse_y = event.motion.y;
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    app.ui.mouse_x = event.button.x;
+                    app.ui.mouse_y = event.button.y;
+                    app.ui.mouse_down = 1;
+                    app.ui.mouse_pressed = 1;
+                }
+                break;
+            case SDL_MOUSEBUTTONUP:
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    app.ui.mouse_down = 0;
+                    app.ui.mouse_released = 1;
+                }
+                break;
+            case SDL_MOUSEWHEEL:
+                app.ui.wheel += event.wheel.y;
+                break;
+            case SDL_TEXTINPUT:
+                if (app.ui.text_len + (int)strlen(event.text.text) < UI_TEXT_MAX - 1) {
+                    strncat(app.ui.text, event.text.text,
+                            sizeof(app.ui.text) - strlen(app.ui.text) - 1);
+                    app.ui.text_len = (int)strlen(app.ui.text);
+                }
+                break;
+            case SDL_KEYDOWN:
+                switch (event.key.keysym.sym) {
+                case SDLK_BACKSPACE:
+                    app.ui.key_backspace = 1;
+                    break;
+                case SDLK_RETURN:
+                case SDLK_KP_ENTER:
+                    app.ui.key_enter = 1;
+                    break;
+                case SDLK_TAB:
+                    app.ui.key_tab = 1;
+                    break;
+                case SDLK_ESCAPE:
+                    app.ui.key_escape = 1;
+                    if (app.browser.active) {
+                        app.browser.active = 0;
+                    }
+                    break;
+                case SDLK_v:
+                    if ((event.key.keysym.mod & KMOD_CTRL) != 0) {
+                        clipboard = SDL_GetClipboardText();
+                        app.ui.clipboard = clipboard;
+                    }
+                    break;
+                default:
+                    break;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (app.ui.key_tab) {
+            app.focus += 1;
+            if (app.focus > FIELD_LAST) {
+                app.focus = FIELD_TITLE;
+            }
+        }
+        if (app.browser.active) {
+            draw_browser(&app);
+        } else {
+            draw_form(&app);
+        }
+
+        if (app.running) {
+            pump_child(&app);
+            if (child_poll_exit(&app.child)) {
+                pump_child(&app);
+                flush_carry(&app);
+                app.running = 0;
+                if (app.child.exit_code == 0 && app.result[0] != '\0') {
+                    app.progress = 1.0f;
+                    snprintf(app.progress_label, sizeof(app.progress_label), "finished");
+                    log_add(&app.log, "--- pipeline finished ---");
+                } else {
+                    snprintf(app.progress_label, sizeof(app.progress_label), "failed");
+                    log_add(&app.log, "--- pipeline failed (exit %d) ---", app.child.exit_code);
+                }
+            }
+        }
+
+        if (clipboard != NULL) {
+            SDL_free((void *)clipboard);
+            clipboard = NULL;
+            app.ui.clipboard = NULL;
+        }
+        SDL_RenderPresent(app.renderer);
+        SDL_Delay(8);
+    }
+
+    if (app.running) {
+        child_terminate(&app.child);
+    }
+    log_free(&app.log);
+    ui_shutdown(&app.ui);
+    SDL_DestroyRenderer(app.renderer);
+    SDL_DestroyWindow(app.window);
+    TTF_Quit();
+    SDL_Quit();
+    return 0;
+}
