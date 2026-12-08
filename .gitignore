@@ -1,0 +1,11 @@
+# compiled GUI
+bin/*
+!bin/.gitkeep
+
+# generated videos and the temporary mix/work files
+output/*
+!output/.gitkeep
+
+# python cache
+__pycache__/
+*.pyc
