@@ -1,0 +1,267 @@
+"""Compilation: mix the scheduled events, encode the still image, mux the mp4."""
+
+import os
+import shutil
+import time
+
+import numpy as np
+
+import audio_io
+import effects
+import ffmpeg_tools
+import timeline
+from audio_io import CHANNELS, SAMPLE_RATE
+
+VIDEO_WIDTH = 1920
+VIDEO_HEIGHT = 1080
+VIDEO_FPS = 30
+IMAGE_BOX = 512
+
+# Progress bar layout: each stage owns a slice of the bar.
+P_PREPARE_END = 0.03
+P_MIX_END = 0.55
+P_VIDEO_END = 0.93
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+def format_time(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    rest = seconds % 60
+    return "%d:%02d:%05.2f" % (hours, minutes, rest)
+
+
+class Renderer:
+    def __init__(self, options, reporter):
+        self.o = options
+        self.rep = reporter
+        self.ffmpeg = None
+        self.workdir = None
+        self.frame_path = None
+        self.video_path = None
+
+    # -- public -------------------------------------------------------------
+    def run(self):
+        self._check_inputs()
+        self.ffmpeg = ffmpeg_tools.require_ffmpeg(self.rep)
+        os.makedirs(self.o.output_dir, exist_ok=True)
+        self.workdir = os.path.join(self.o.output_dir, ".work-%d" % os.getpid())
+        os.makedirs(self.workdir, exist_ok=True)
+        try:
+            return self._run()
+        finally:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+
+    # -- steps --------------------------------------------------------------
+    def _check_inputs(self):
+        if not os.path.isdir(self.o.folder):
+            raise RenderError("sound folder not found: %s" % self.o.folder)
+        if not os.path.isfile(self.o.image):
+            raise RenderError("image not found: %s" % self.o.image)
+        if self.o.seconds <= 0:
+            raise RenderError("length must be positive")
+
+    def _run(self):
+        rep = self.rep
+        started = time.time()
+        rep.status("[timeline] scanning %s" % self.o.folder)
+        sounds = audio_io.list_sounds(self.o.folder)
+        if not sounds:
+            raise RenderError("no sound file found in %s" % self.o.folder)
+        rep.debug("[timeline] %d sound(s): %s" % (
+            len(sounds), ", ".join(os.path.basename(p) for p in sounds[:8]) +
+            (" ..." if len(sounds) > 8 else "")))
+
+        limits = timeline.build_limits(
+            sounds, self.o.limit, timeline.split_entries(self.o.overrides), rep)
+        specials = timeline.parse_specials(self.o.specials, sounds, rep)
+        if specials:
+            rep.debug("[timeline] %d special event(s)" % len(specials))
+
+        rng = np.random.default_rng()
+        plan = timeline.build_plan(sounds, self.o.events, limits, specials, rng, rep)
+        if not plan:
+            raise RenderError("no event could be planned, check the appearance limits")
+        rep.debug("[timeline] %d event(s) planned, %d of them special" % (
+            len(plan), sum(1 for slot in plan if slot.forced)))
+
+        rep.progress(P_PREPARE_END, "preparing the image")
+        self._prepare_image()
+
+        events_end = self._render_audio(plan, rng)
+
+        requested = float(self.o.seconds)
+        total = max(requested, events_end + 0.5)
+        if total > requested + 0.001:
+            rep.warn(
+                "[timeline] the queue pushed events past the requested length: "
+                "video will be %s instead of %s" % (format_time(total), format_time(requested))
+            )
+            rep.status("[timeline] actual length: %s" % format_time(total))
+        else:
+            rep.debug("[timeline] length kept at %s" % format_time(total))
+
+        rep.progress(P_MIX_END, "encoding the video")
+        self._encode_video(total)
+
+        rep.progress(P_VIDEO_END, "muxing audio and video")
+        output = self._mux(total)
+
+        rep.debug("[render] done in %.1f s" % (time.time() - started))
+        rep.progress(1.0, "finished")
+        rep.done(output)
+        return output
+
+    def _prepare_image(self):
+        target = os.path.join(self.workdir, "frame.png")
+        filters = (
+            "scale=%d:%d:force_original_aspect_ratio=decrease,"
+            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,"
+            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black"
+        ) % (
+            IMAGE_BOX, IMAGE_BOX, IMAGE_BOX, IMAGE_BOX,
+            VIDEO_WIDTH, VIDEO_HEIGHT,
+        )
+        ffmpeg_tools.run(self.ffmpeg, [
+            "-y", "-i", self.o.image, "-vf", filters, "-frames:v", "1", target,
+        ], reporter=self.rep)
+        self.frame_path = target
+        self.rep.debug("[image] %dx%d canvas, %dx%d image box" % (
+            VIDEO_WIDTH, VIDEO_HEIGHT, IMAGE_BOX, IMAGE_BOX))
+
+    def _render_audio(self, plan, rng):
+        rep = self.rep
+        rep.status("[mix] mixing %d event(s) at %d Hz" % (len(plan), SAMPLE_RATE))
+        mix = audio_io.MixBuffer(
+            os.path.join(self.workdir, "mix.f32"),
+            int(round(self.o.seconds * SAMPLE_RATE)),
+        )
+        decoder = audio_io.Decoder(self.ffmpeg)
+        scheduler = timeline.QueueScheduler()
+        placed = 0
+        try:
+            for index, slot in enumerate(plan, start=1):
+                try:
+                    raw = decoder.load(slot.path)
+                except Exception as error:  # unreadable file: skip, do not abort
+                    rep.warn("[mix] skipped %s (%s)" % (slot.name, error))
+                    continue
+
+                chain = list(slot.effects)
+                if not slot.forced:
+                    chain = effects.random_chain(rng)
+                try:
+                    audio = effects.apply_chain(raw, SAMPLE_RATE, chain, rng)
+                except Exception as error:
+                    rep.warn("[mix] effect failed on %s (%s), event kept dry" % (slot.name, error))
+                    audio = raw
+
+                audio = effects.finalise(audio)
+                duration = audio.shape[0] / float(SAMPLE_RATE)
+                desired = float(rng.uniform(0.0, max(0.0, self.o.seconds - 1.0)))
+                start = scheduler.place(desired, duration)
+                mix.add(int(round(start * SAMPLE_RATE)), audio)
+                placed += 1
+
+                rep.debug("[mix] %3d/%d %-28s t=%s dur=%.2fs fx=%s" % (
+                    index, len(plan), slot.name, format_time(start), duration,
+                    "+".join(chain) if chain else "none"))
+                rep.progress(
+                    P_PREPARE_END + (P_MIX_END - P_PREPARE_END) * index / float(len(plan)),
+                    "mixing %d/%d" % (index, len(plan)),
+                )
+        except Exception:
+            mix.close()
+            raise
+
+        if placed == 0:
+            raise RenderError("no event could be decoded from %s" % self.o.folder)
+
+        end = scheduler.prev_end or float(self.o.seconds)
+        rep.debug("[mix] %d timestamp(s) pushed to avoid overlap" % scheduler.pushed)
+        rep.debug("[mix] last event ends at %s" % format_time(end))
+        self._mix = mix
+        return end
+
+    def _encode_video(self, seconds):
+        target = os.path.join(self.workdir, "video.mp4")
+        rep = self.rep
+
+        def on_progress(fraction):
+            rep.progress(P_MIX_END + (P_VIDEO_END - P_MIX_END) * fraction,
+                         "encoding video %.0f%%" % (fraction * 100.0))
+
+        ffmpeg_tools.run(self.ffmpeg, [
+            "-y",
+            "-loop", "1",
+            "-framerate", str(VIDEO_FPS),
+            "-i", self.frame_path,
+            "-t", "%.3f" % seconds,
+            "-vf", "format=yuv420p",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-tune", "stillimage",
+            "-crf", "20",
+            "-g", "300",
+            "-pix_fmt", "yuv420p",
+            target,
+        ], total_seconds=seconds, on_progress=on_progress, reporter=rep)
+        self.video_path = target
+        rep.debug("[video] %d frame(s) encoded" % int(round(seconds * VIDEO_FPS)))
+
+    def _mux(self, seconds):
+        rep = self.rep
+        title = self.o.title.strip() or "untitled"
+        slug = _slug(title)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        output = os.path.join(self.o.output_dir, "%s-%s.mp4" % (slug, stamp))
+
+        mix = self._mix
+        frames = int(round(seconds * SAMPLE_RATE))
+        peak = mix.peak(frames)
+        gain = 1.0
+        if peak > 0.99:
+            gain = 0.99 / peak
+            rep.debug("[mix] master gain %.3f (peak was %.2f)" % (gain, peak))
+
+        args_before = ["-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
+                       "-i", "pipe:0"]
+
+        def on_progress(fraction):
+            rep.progress(P_VIDEO_END + (1.0 - P_VIDEO_END) * fraction,
+                         "writing mp4 %.0f%%" % (fraction * 100.0))
+
+        try:
+            ffmpeg_tools.run_with_audio_stdin(
+                self.ffmpeg,
+                args_before,
+                [
+                    "-i", self.video_path,
+                    "-map", "0:a", "-map", "1:v",
+                    "-c:v", "copy",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE),
+                    "-movflags", "+faststart",
+                    "-metadata", "title=%s" % title,
+                    "-metadata", "artist=video-maker",
+                    "-metadata", "comment=video-maker timeline",
+                    "-shortest",
+                    output,
+                ],
+                mix.chunks(frames, gain=gain),
+                total_seconds=seconds,
+                on_progress=on_progress,
+                reporter=rep,
+            )
+        finally:
+            mix.close()
+        return output
+
+
+def _slug(text):
+    cleaned = "".join(c if c.isalnum() or c in "-_ " else "-" for c in text).strip()
+    cleaned = "-".join(cleaned.split())
+    return (cleaned[:60] or "video").lower()
