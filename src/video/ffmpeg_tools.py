@@ -179,6 +179,60 @@ def decode(ffmpeg, path, sample_rate, channels):
     return proc.stdout
 
 
+_PROGRESS_KEYS = ("progress", "out_time", "frame", "fps", "bitrate", "total_size",
+                  "out_time_ms", "dup_frames", "drop_frames", "speed")
+
+
+def _progress_line(text, total_seconds, on_progress, reporter, tail):
+    """Handle one line of ffmpeg's '-progress pipe:1' output."""
+    line = text.strip()
+    if not line:
+        return
+    key, _, value = line.partition("=")
+    if key == "out_time_us":
+        if on_progress and total_seconds > 0:
+            try:
+                seconds = int(value) / 1e6
+            except ValueError:
+                seconds = 0.0
+            on_progress(min(1.0, max(0.0, seconds / total_seconds)))
+        return
+    if key in _PROGRESS_KEYS:
+        if key == "progress" and value == "end" and on_progress:
+            on_progress(1.0)
+        return
+    tail.append(line)
+    if len(tail) > 40:
+        tail.pop(0)
+    if reporter:
+        reporter.debug("ffmpeg: " + line)
+
+
+def _read_progress(proc, total_seconds, on_progress, reporter, tail):
+    """Read ffmpeg's stdout as bytes and split it into lines.
+
+    Binary mode matters: stdin is a pipe in run_with_audio_stdin, and a text
+    mode Popen rejects the raw float32 chunks the writer thread sends.
+    """
+    pending = b""
+    assert proc.stdout is not None
+    while True:
+        block = proc.stdout.read(4096)
+        if not block:
+            break
+        pending += block
+        while True:
+            index = pending.find(b"\n")
+            if index < 0:
+                break
+            raw, pending = pending[:index], pending[index + 1:]
+            _progress_line(raw.decode("utf-8", "replace"),
+                           total_seconds, on_progress, reporter, tail)
+    if pending.strip():
+        _progress_line(pending.decode("utf-8", "replace"),
+                       total_seconds, on_progress, reporter, tail)
+
+
 def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None):
     """Run ffmpeg with '-progress pipe:1' and stream its progress.
 
@@ -197,36 +251,13 @@ def run(ffmpeg, args, total_seconds=0.0, on_progress=None, reporter=None):
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        bufsize=1,
-        universal_newlines=True,
+        bufsize=0,
     )
     tail = []
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        key, _, value = line.partition("=")
-        if key == "out_time_us":
-            if on_progress and total_seconds > 0:
-                try:
-                    seconds = int(value) / 1e6
-                except ValueError:
-                    seconds = 0.0
-                on_progress(min(1.0, max(0.0, seconds / total_seconds)))
-            continue
-        if key in ("progress", "out_time", "frame", "fps", "bitrate", "total_size",
-                   "out_time_ms", "dup_frames", "drop_frames", "speed"):
-            if key == "progress" and value == "end" and on_progress:
-                on_progress(1.0)
-            continue
-        tail.append(line)
-        if len(tail) > 40:
-            tail.pop(0)
-        if reporter:
-            reporter.debug("ffmpeg: " + line)
+    _read_progress(proc, total_seconds, on_progress, reporter, tail)
 
     code = proc.wait()
     if code != 0:
@@ -249,21 +280,26 @@ def run_with_audio_stdin(ffmpeg, args_before_input, args_after_input, chunks,
     if reporter:
         reporter.debug("[ffmpeg] " + " ".join(shlex.quote(a) for a in cmd[1:]))
 
+    # Binary stdin and stdout: the audio chunks are raw float32 bytes, and a
+    # text mode pipe would fail on every single one of them (silent video).
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        bufsize=1,
-        universal_newlines=True,
+        bufsize=0,
     )
+    failure = []
+    sent = [0]
 
     def feed():
         try:
+            assert proc.stdin is not None
             for chunk in chunks:
                 proc.stdin.write(chunk)
-        except (BrokenPipeError, ValueError):
-            pass
+                sent[0] += len(chunk)
+        except Exception as error:  # noqa: BLE001 - reported once the run ends
+            failure.append("%s: %s" % (type(error).__name__, error))
         finally:
             try:
                 proc.stdin.close()
@@ -274,33 +310,14 @@ def run_with_audio_stdin(ffmpeg, args_before_input, args_after_input, chunks,
     writer.start()
 
     tail = []
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        key, _, value = line.partition("=")
-        if key == "out_time_us":
-            if on_progress and total_seconds > 0:
-                try:
-                    seconds = int(value) / 1e6
-                except ValueError:
-                    seconds = 0.0
-                on_progress(min(1.0, max(0.0, seconds / total_seconds)))
-            continue
-        if key in ("progress", "out_time", "frame", "fps", "bitrate", "total_size",
-                   "out_time_ms", "dup_frames", "drop_frames", "speed"):
-            if key == "progress" and value == "end" and on_progress:
-                on_progress(1.0)
-            continue
-        tail.append(line)
-        if len(tail) > 40:
-            tail.pop(0)
-        if reporter:
-            reporter.debug("ffmpeg: " + line)
+    _read_progress(proc, total_seconds, on_progress, reporter, tail)
 
     writer.join()
     code = proc.wait()
+    if failure:
+        raise FfmpegError("could not feed the audio to ffmpeg (%s)" % failure[0])
     if code != 0:
         reason = " | ".join(tail[-5:]) if tail else "no message"
         raise FfmpegError("ffmpeg exited with %d (%s)" % (code, reason))
+    if reporter:
+        reporter.debug("[ffmpeg] %d MiB of audio written to stdin" % (sent[0] // (1024 * 1024)))
