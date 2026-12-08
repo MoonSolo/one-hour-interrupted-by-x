@@ -31,6 +31,7 @@
 #define APP_H 800
 #define PAD 24
 #define MAX_ENTRIES 512
+#define EFFECT_COUNT 32
 #define FIELD_TITLE 1
 #define FIELD_LENGTH 2
 #define FIELD_EVENTS 3
@@ -38,8 +39,18 @@
 #define FIELD_SPECIALS 5
 #define FIELD_OVERRIDES 6
 #define FIELD_IMAGE 7
-#define FIELD_GPU 8
-#define FIELD_LAST FIELD_GPU
+#define FIELD_SEED 8
+#define FIELD_LAST FIELD_SEED
+
+/* Must stay in sync with EFFECT_NAMES in src/video/effects.py. */
+static const char *EFFECT_NAMES[EFFECT_COUNT] = {
+    "reverb", "pitch", "speed", "delay", "echo", "distortion", "eq",
+    "compression", "limiter", "filter", "low-pass", "high-pass", "chorus",
+    "flanger", "phaser", "tremolo", "vibrato", "auto-tune", "bitcrusher",
+    "saturation", "noise-gate", "de-esser", "stereo-widening", "panning",
+    "sidechain", "ducking", "reverse", "granular", "ring-modulation",
+    "formant-shifting", "time-stretch", "pitch-shift",
+};
 
 typedef struct {
     char folder[1024];
@@ -50,7 +61,7 @@ typedef struct {
     char limit[16];
     char specials[512];
     char overrides[512];
-    char gpu[8];
+    char seed[32];
 } Form;
 
 typedef struct {
@@ -77,7 +88,15 @@ typedef struct {
     Log log;
     int log_scroll;
     int focus;
-    int use_gpu;
+    int encoder;              /* 0 = cpu, 1 = gpu 0, 2 = gpu 1 */
+
+    int effects[EFFECT_COUNT];
+    int effects_open;
+    SDL_Window *fx_window;
+    SDL_Renderer *fx_renderer;
+    Ui fx_ui;
+    Uint32 main_wid;
+    Uint32 fx_wid;
 
     Child child;
     int running;
@@ -91,6 +110,8 @@ typedef struct {
     char script[1024];
     char output_dir[1024];
 } App;
+
+static void effects_argument(App *app, char *out, size_t size);
 
 /* ----------------------------------------------------------- file utils -- */
 
@@ -887,6 +908,7 @@ static void start_render(App *app)
     char error[512];
     char log_path[1200];
     char python[1024];
+    char effects_arg[512];
     char *argv[40];
     int count = 0;
     int needs_dash3 = 0;
@@ -915,6 +937,7 @@ static void start_render(App *app)
         return;
     }
     log_add(&app->log, "output folder: %s", app->output_dir);
+    effects_argument(app, effects_arg, sizeof(effects_arg));
 
     argv[count++] = python;
     if (needs_dash3) {
@@ -937,10 +960,14 @@ static void start_render(App *app)
     argv[count++] = app->form.specials;
     argv[count++] = "--overrides";
     argv[count++] = app->form.overrides;
+    argv[count++] = "--effects";
+    argv[count++] = effects_arg;
+    argv[count++] = "--seed";
+    argv[count++] = app->form.seed;
     argv[count++] = "--output-dir";
     argv[count++] = app->output_dir;
     argv[count++] = "--gpu";
-    argv[count++] = app->use_gpu ? (app->form.gpu[0] != '\0' ? app->form.gpu : "0") : "cpu";
+    argv[count++] = app->encoder == 0 ? "cpu" : (app->encoder == 1 ? "0" : "1");
     argv[count] = NULL;
 
     join_path(log_path, sizeof(log_path), app->output_dir, ".pipeline.log");
@@ -970,6 +997,152 @@ static int encoder_toggle(Ui *ui, SDL_Rect rect, const char *label, int active)
         ui_frame(ui, (SDL_Rect){rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2}, ui->accent);
     }
     return clicked;
+}
+
+static int count_effects(App *app)
+{
+    int index;
+    int count = 0;
+    for (index = 0; index < EFFECT_COUNT; ++index) {
+        count += app->effects[index] ? 1 : 0;
+    }
+    return count;
+}
+
+static int ui_checkbox(Ui *ui, SDL_Rect box, const char *label, int *value)
+{
+    int hovered = ui_hit(ui, box);
+    SDL_Rect mark = {box.x, box.y + (box.h - 16) / 2, 16, 16};
+
+    if (hovered) {
+        ui_fill(ui, box, ui->panel_alt);
+    }
+    ui_fill(ui, mark, *value ? ui->accent : ui->panel);
+    ui_frame(ui, mark, *value ? ui->accent : ui->border);
+    ui_text_in(ui, (SDL_Rect){mark.x + 24, box.y, box.w - 24, box.h}, label,
+               *value ? ui->text_col : ui->dim, ui->font);
+    if (hovered && ui->mouse_pressed) {
+        *value = !*value;
+        return 1;
+    }
+    return 0;
+}
+
+static void effects_argument(App *app, char *out, size_t size)
+{
+    size_t used = 0;
+    int index;
+
+    out[0] = '\0';
+    for (index = 0; index < EFFECT_COUNT; ++index) {
+        int wrote;
+        if (!app->effects[index]) {
+            continue;
+        }
+        if (used + 2 >= size) {
+            break;
+        }
+        wrote = snprintf(out + used, size - used, "%s%s",
+                         used > 0 ? "," : "", EFFECT_NAMES[index]);
+        if (wrote < 0) {
+            break;
+        }
+        used += (size_t)wrote;
+    }
+}
+
+static void draw_effects_window(App *app)
+{
+    Ui *ui = &app->fx_ui;
+    int w = ui->w;
+    int h = ui->h;
+    int row_h = 26;
+    int top = 78;
+    int col_w = (w - 3 * PAD) / 2;
+    int index;
+    char line[128];
+
+    ui_text(ui, PAD, 22, "EFFECTS", ui->text_col, ui->font_bold);
+    snprintf(line, sizeof(line), "%d of %d selected, picked at random per event",
+             count_effects(app), EFFECT_COUNT);
+    ui_text(ui, PAD, 48, line, ui->dim, ui->font);
+
+    if (col_w < 120) {
+        col_w = 120;
+    }
+    for (index = 0; index < EFFECT_COUNT; ++index) {
+        int column = index / 16;
+        int row = index % 16;
+        SDL_Rect box = {PAD + column * (col_w + PAD), top + row * row_h, col_w, row_h - 4};
+        ui_checkbox(ui, box, EFFECT_NAMES[index], &app->effects[index]);
+    }
+
+    {
+        SDL_Rect all = {PAD, h - PAD - 36, 110, 36};
+        SDL_Rect none = {PAD + 120, h - PAD - 36, 110, 36};
+        SDL_Rect close = {w - PAD - 130, h - PAD - 36, 130, 36};
+
+        if (ui_button(ui, all, "ALL", 1)) {
+            for (index = 0; index < EFFECT_COUNT; ++index) {
+                app->effects[index] = 1;
+            }
+        }
+        if (ui_button(ui, none, "NONE", 1)) {
+            for (index = 0; index < EFFECT_COUNT; ++index) {
+                app->effects[index] = 0;
+            }
+        }
+        if (ui_button(ui, close, "CLOSE", 1)) {
+            app->effects_open = 0;
+            SDL_HideWindow(app->fx_window);
+        }
+    }
+}
+
+static void effects_open(App *app)
+{
+    if (app->fx_window != NULL) {
+        app->effects_open = 1;
+        SDL_ShowWindow(app->fx_window);
+        SDL_RaiseWindow(app->fx_window);
+        return;
+    }
+    app->fx_window = SDL_CreateWindow("Effects - Video Maker",
+                                      SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                      600, 600, SDL_WINDOW_RESIZABLE);
+    if (app->fx_window == NULL) {
+        log_add(&app->log, "cannot open the effects window: %s", SDL_GetError());
+        return;
+    }
+    app->fx_renderer = SDL_CreateRenderer(app->fx_window, -1,
+                                          SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (app->fx_renderer == NULL) {
+        app->fx_renderer = SDL_CreateRenderer(app->fx_window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (app->fx_renderer == NULL) {
+        log_add(&app->log, "cannot draw the effects window: %s", SDL_GetError());
+        SDL_DestroyWindow(app->fx_window);
+        app->fx_window = NULL;
+        return;
+    }
+    if (ui_init(&app->fx_ui, app->fx_renderer) != 0) {
+        log_add(&app->log, "cannot load the fonts for the effects window");
+        SDL_DestroyRenderer(app->fx_renderer);
+        app->fx_renderer = NULL;
+        SDL_DestroyWindow(app->fx_window);
+        app->fx_window = NULL;
+        return;
+    }
+    app->fx_wid = SDL_GetWindowID(app->fx_window);
+    app->effects_open = 1;
+}
+
+static void effects_close(App *app)
+{
+    app->effects_open = 0;
+    if (app->fx_window != NULL) {
+        SDL_HideWindow(app->fx_window);
+    }
 }
 
 static void draw_field(App *app, SDL_Rect rect, const char *label, int id,
@@ -1029,6 +1202,7 @@ static void draw_form(App *app)
             SDL_Rect length_rect = {label_column, y + 18, 120, row_h};
             SDL_Rect events_rect = {label_column + 120 + 120, y + 18, 90, row_h};
             SDL_Rect limit_rect = {label_column + 120 + 120 + 90 + 120, y + 18, 80, row_h};
+            SDL_Rect seed_rect = {limit_rect.x + 80 + 120, y + 18, 110, row_h};
 
             draw_field(app, length_rect, "LENGTH", FIELD_LENGTH,
                        app->form.length, sizeof(app->form.length), "1h");
@@ -1036,6 +1210,8 @@ static void draw_form(App *app)
                        app->form.events, sizeof(app->form.events), "100");
             draw_field(app, limit_rect, "LIMIT", FIELD_LIMIT,
                        app->form.limit, sizeof(app->form.limit), "1");
+            draw_field(app, seed_rect, "SEED", FIELD_SEED,
+                       app->form.seed, sizeof(app->form.seed), "random");
             y += row_h + gap + 18;
         }
 
@@ -1066,27 +1242,29 @@ static void draw_form(App *app)
 
         {
             int label_y = y + 18 - ui_line_h(ui->font) - 4;
-            SDL_Rect cpu_rect = {label_column, y + 18, 88, row_h};
-            SDL_Rect gpu_rect = {label_column + 94, y + 18, 88, row_h};
-            SDL_Rect gpu_field = {label_column + 94 + 88 + 110, y + 18, 60, row_h};
+            SDL_Rect cpu_rect = {label_column, y + 18, 76, row_h};
+            SDL_Rect gpu0_rect = {cpu_rect.x + 82, y + 18, 96, row_h};
+            SDL_Rect gpu1_rect = {gpu0_rect.x + 102, y + 18, 96, row_h};
+            SDL_Rect fx_rect = {gpu1_rect.x + 102 + 32, y + 18, 190, row_h};
+            char fx_label[64];
 
             ui_text(ui, label_column, label_y, "ENCODER", ui->dim, ui->font);
-            ui_text(ui, gpu_field.x, label_y, "GPU", ui->dim, ui->font);
-            if (encoder_toggle(ui, cpu_rect, "CPU", !app->use_gpu)) {
-                app->use_gpu = 0;
+            if (encoder_toggle(ui, cpu_rect, "CPU", app->encoder == 0)) {
+                app->encoder = 0;
             }
-            if (encoder_toggle(ui, gpu_rect, "GPU", app->use_gpu)) {
-                app->use_gpu = 1;
+            if (encoder_toggle(ui, gpu0_rect, "GPU 0", app->encoder == 1)) {
+                app->encoder = 1;
             }
-            if (ui_text_input(ui, FIELD_GPU, gpu_field, app->form.gpu,
-                              sizeof(app->form.gpu), &app->focus, "0")) {
-                app->use_gpu = 1;
+            if (encoder_toggle(ui, gpu1_rect, "GPU 1", app->encoder == 2)) {
+                app->encoder = 2;
+            }
+            snprintf(fx_label, sizeof(fx_label), "EFFECTS %d/%d",
+                     count_effects(app), EFFECT_COUNT);
+            if (ui_button(ui, fx_rect, fx_label, app->running ? 0 : 1)) {
+                effects_open(app);
             }
             y += row_h + gap + 18;
         }
-
-        ui_text(ui, PAD, y, "effects are picked at random among the 32 available", ui->dim, ui->font);
-        y += 26;
     }
 
     log_top = y;
@@ -1121,6 +1299,7 @@ int main(int argc, char **argv)
 {
     App app;
     int running = 1;
+    int index;
     const char *clipboard = NULL;
     (void)argc;
     (void)argv;
@@ -1129,7 +1308,11 @@ int main(int argc, char **argv)
     snprintf(app.form.length, sizeof(app.form.length), "1h");
     snprintf(app.form.events, sizeof(app.form.events), "100");
     snprintf(app.form.limit, sizeof(app.form.limit), "1");
-    snprintf(app.form.gpu, sizeof(app.form.gpu), "0");
+    app.form.seed[0] = '\0';
+    for (index = 0; index < EFFECT_COUNT; ++index) {
+        app.effects[index] = 1;
+    }
+    app.encoder = 0;
     app.focus = -1;
     app.browser.selected = -1;
 
@@ -1168,6 +1351,7 @@ int main(int argc, char **argv)
         SDL_Quit();
         return 1;
     }
+    app.main_wid = SDL_GetWindowID(app.window);
 
     log_init(&app.log, 4000);
     if (!find_project(&app)) {
@@ -1188,6 +1372,13 @@ int main(int argc, char **argv)
         ui_resize(&app.ui, size.w, size.h);
 
         ui_begin(&app.ui);
+        if (app.effects_open && app.fx_renderer != NULL) {
+            int fx_width = 0;
+            int fx_height = 0;
+            SDL_GetRendererOutputSize(app.fx_renderer, &fx_width, &fx_height);
+            ui_resize(&app.fx_ui, fx_width, fx_height);
+            ui_begin(&app.fx_ui);
+        }
         clipboard = NULL;
         while (SDL_PollEvent(&event)) {
             switch (event.type) {
@@ -1195,7 +1386,18 @@ int main(int argc, char **argv)
                 running = 0;
                 break;
             case SDL_WINDOWEVENT:
-                if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                if (app.effects_open && event.window.windowID == app.fx_wid) {
+                    if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
+                        effects_close(&app);
+                    }
+                    break;
+                }
+                if (event.window.windowID != app.main_wid) {
+                    break;
+                }
+                if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
+                    running = 0;
+                } else if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                     int width = 0;
                     int height = 0;
                     SDL_GetRendererOutputSize(app.renderer, &width, &height);
@@ -1203,11 +1405,23 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_MOUSEMOTION:
-                app.ui.mouse_x = event.motion.x;
-                app.ui.mouse_y = event.motion.y;
+                if (app.effects_open && event.motion.windowID == app.fx_wid) {
+                    app.fx_ui.mouse_x = event.motion.x;
+                    app.fx_ui.mouse_y = event.motion.y;
+                } else {
+                    app.ui.mouse_x = event.motion.x;
+                    app.ui.mouse_y = event.motion.y;
+                }
                 break;
             case SDL_MOUSEBUTTONDOWN:
-                if (event.button.button == SDL_BUTTON_LEFT) {
+                if (app.effects_open && event.button.windowID == app.fx_wid) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        app.fx_ui.mouse_x = event.button.x;
+                        app.fx_ui.mouse_y = event.button.y;
+                        app.fx_ui.mouse_pressed = 1;
+                        app.fx_ui.mouse_down = 1;
+                    }
+                } else if (event.button.button == SDL_BUTTON_LEFT) {
                     app.ui.mouse_x = event.button.x;
                     app.ui.mouse_y = event.button.y;
                     app.ui.mouse_down = 1;
@@ -1215,15 +1429,28 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_MOUSEBUTTONUP:
-                if (event.button.button == SDL_BUTTON_LEFT) {
+                if (app.effects_open && event.button.windowID == app.fx_wid) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        app.fx_ui.mouse_down = 0;
+                        app.fx_ui.mouse_released = 1;
+                    }
+                } else if (event.button.button == SDL_BUTTON_LEFT) {
                     app.ui.mouse_down = 0;
                     app.ui.mouse_released = 1;
                 }
                 break;
             case SDL_MOUSEWHEEL:
-                app.ui.wheel += event.wheel.y;
+                if (app.effects_open && app.fx_window != NULL &&
+                    SDL_GetMouseFocus() == app.fx_window) {
+                    app.fx_ui.wheel += event.wheel.y;
+                } else {
+                    app.ui.wheel += event.wheel.y;
+                }
                 break;
             case SDL_TEXTINPUT:
+                if (SDL_GetKeyboardFocus() != app.window) {
+                    break;
+                }
                 if (app.ui.text_len + (int)strlen(event.text.text) < UI_TEXT_MAX - 1) {
                     strncat(app.ui.text, event.text.text,
                             sizeof(app.ui.text) - strlen(app.ui.text) - 1);
@@ -1231,6 +1458,13 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_KEYDOWN:
+                if (event.key.keysym.sym == SDLK_ESCAPE && app.effects_open) {
+                    effects_close(&app);
+                    break;
+                }
+                if (SDL_GetKeyboardFocus() != app.window) {
+                    break;
+                }
                 switch (event.key.keysym.sym) {
                 case SDLK_BACKSPACE:
                     app.ui.key_backspace = 1;
@@ -1274,6 +1508,9 @@ int main(int argc, char **argv)
         } else {
             draw_form(&app);
         }
+        if (app.effects_open && app.fx_renderer != NULL) {
+            draw_effects_window(&app);
+        }
 
         if (app.running) {
             pump_child(&app);
@@ -1298,11 +1535,19 @@ int main(int argc, char **argv)
             app.ui.clipboard = NULL;
         }
         SDL_RenderPresent(app.renderer);
+        if (app.effects_open && app.fx_renderer != NULL) {
+            SDL_RenderPresent(app.fx_renderer);
+        }
         SDL_Delay(8);
     }
 
     if (app.running) {
         child_terminate(&app.child);
+    }
+    if (app.fx_window != NULL) {
+        ui_shutdown(&app.fx_ui);
+        SDL_DestroyRenderer(app.fx_renderer);
+        SDL_DestroyWindow(app.fx_window);
     }
     log_free(&app.log);
     ui_shutdown(&app.ui);
