@@ -1,5 +1,6 @@
 """Compilation: mix the scheduled events, encode the still image, mux the mp4."""
 
+import json
 import os
 import shutil
 import time
@@ -41,14 +42,19 @@ class Renderer:
         self.rep = reporter
         self.ffmpeg = None
         self.workdir = None
+        self.job_dir = None
         self.frame_path = None
         self.video_path = None
+        self.records = []
 
     # -- public -------------------------------------------------------------
     def run(self):
         self._check_inputs()
         self.ffmpeg = ffmpeg_tools.require_ffmpeg(self.rep)
         os.makedirs(self.o.output_dir, exist_ok=True)
+        self.job_dir = self._new_job_dir()
+        os.makedirs(self.job_dir, exist_ok=True)
+        self.rep.debug("[output] video folder: %s" % self.job_dir)
         self.workdir = os.path.join(self.o.output_dir, ".work-%d" % os.getpid())
         os.makedirs(self.workdir, exist_ok=True)
         try:
@@ -57,6 +63,17 @@ class Renderer:
             shutil.rmtree(self.workdir, ignore_errors=True)
 
     # -- steps --------------------------------------------------------------
+    def _new_job_dir(self):
+        """<output>/<title-slug>-<timestamp>/, one folder per video."""
+        slug = _slug(self.o.title.strip() or "untitled")
+        base = "%s-%s" % (slug, time.strftime("%Y%m%d-%H%M%S"))
+        candidate = os.path.join(self.o.output_dir, base)
+        suffix = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(self.o.output_dir, "%s-%d" % (base, suffix))
+            suffix += 1
+        return candidate
+
     def _check_inputs(self):
         if not os.path.isdir(self.o.folder):
             raise RenderError("sound folder not found: %s" % self.o.folder)
@@ -110,6 +127,7 @@ class Renderer:
 
         rep.progress(P_VIDEO_END, "muxing audio and video")
         output = self._mux(total)
+        self._write_timeline(total, output)
 
         rep.debug("[render] done in %.1f s" % (time.time() - started))
         rep.progress(1.0, "finished")
@@ -166,6 +184,16 @@ class Renderer:
                 start = scheduler.place(desired, duration)
                 mix.add(int(round(start * SAMPLE_RATE)), audio)
                 placed += 1
+                self.records.append({
+                    "index": placed,
+                    "sound": slot.name,
+                    "path": slot.path,
+                    "start": round(float(start), 3),
+                    "duration": round(float(duration), 3),
+                    "end": round(float(start) + float(duration), 3),
+                    "effects": list(chain),
+                    "special": bool(slot.forced),
+                })
 
                 rep.debug("[mix] %3d/%d %-28s t=%s dur=%.2fs fx=%s" % (
                     index, len(plan), slot.name, format_time(start), duration,
@@ -191,34 +219,45 @@ class Renderer:
         target = os.path.join(self.workdir, "video.mp4")
         rep = self.rep
 
+        plan = ffmpeg_tools.video_encoder(self.ffmpeg, self.o.gpu, rep)
+        rep.debug("[video] encoder: %s" % plan["label"])
+        try:
+            self._run_encoder(plan, target, seconds)
+        except ffmpeg_tools.FfmpegError as error:
+            if self.o.gpu is None:
+                raise
+            # An encoder can be compiled in without a usable device.
+            rep.warn("[video] the gpu encoder failed (%s); retrying on the cpu" % error)
+            self.o.gpu = None
+            plan = ffmpeg_tools.video_encoder(self.ffmpeg, None, rep)
+            rep.debug("[video] encoder: %s" % plan["label"])
+            self._run_encoder(plan, target, seconds)
+        self.video_path = target
+        rep.debug("[video] %d frame(s) encoded" % int(round(seconds * VIDEO_FPS)))
+
+    def _run_encoder(self, plan, target, seconds):
+        rep = self.rep
+
         def on_progress(fraction):
             rep.progress(P_MIX_END + (P_VIDEO_END - P_MIX_END) * fraction,
                          "encoding video %.0f%%" % (fraction * 100.0))
 
-        ffmpeg_tools.run(self.ffmpeg, [
-            "-y",
+        args = ["-y"] + list(plan["input_args"]) + [
             "-loop", "1",
             "-framerate", str(VIDEO_FPS),
             "-i", self.frame_path,
             "-t", "%.3f" % seconds,
-            "-vf", "format=yuv420p",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-tune", "stillimage",
-            "-crf", "20",
-            "-g", "300",
-            "-pix_fmt", "yuv420p",
-            target,
-        ], total_seconds=seconds, on_progress=on_progress, reporter=rep)
-        self.video_path = target
-        rep.debug("[video] %d frame(s) encoded" % int(round(seconds * VIDEO_FPS)))
+        ]
+        if plan["filters"]:
+            args += ["-vf", plan["filters"]]
+        args += list(plan["codec_args"]) + [target]
+        ffmpeg_tools.run(self.ffmpeg, args, total_seconds=seconds,
+                         on_progress=on_progress, reporter=rep)
 
     def _mux(self, seconds):
         rep = self.rep
         title = self.o.title.strip() or "untitled"
-        slug = _slug(title)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        output = os.path.join(self.o.output_dir, "%s-%s.mp4" % (slug, stamp))
+        output = os.path.join(self.job_dir, "%s.mp4" % _slug(title))
 
         mix = self._mix
         frames = int(round(seconds * SAMPLE_RATE))
@@ -259,6 +298,26 @@ class Renderer:
         finally:
             mix.close()
         return output
+
+    def _write_timeline(self, total, output):
+        """Record the chosen timestamps next to the video."""
+        target = os.path.join(self.job_dir, "timestamps.json")
+        data = {
+            "title": self.o.title.strip() or "untitled",
+            "video": os.path.basename(output),
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "requested_seconds": round(float(self.o.seconds), 3),
+            "actual_seconds": round(float(total), 3),
+            "sample_rate": SAMPLE_RATE,
+            "channels": CHANNELS,
+            "event_count": len(self.records),
+            "events": self.records,
+        }
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        self.rep.debug("[timeline] %d timestamp(s) written to %s" % (
+            len(self.records), target))
 
 
 def _slug(text):
