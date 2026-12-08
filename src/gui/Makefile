@@ -27,15 +27,18 @@ endif
 
 ifeq ($(OS),Windows_NT)
 BIN := ../../bin/video-maker.exe
+# the native Explorer dialogs (SHBrowseForFolder / GetOpenFileName)
+WIN_LIBS := -lcomdlg32 -lshell32 -lole32
 else
 BIN := ../../bin/video-maker
+WIN_LIBS :=
 endif
 
 all: $(BIN)
 
 $(BIN): $(SRC) $(HEADERS)
 	@mkdir -p ../../bin
-	$(CC) $(CFLAGS) $(SDL_CFLAGS) -o $@ $(SRC) $(SDL_LIBS)
+	$(CC) $(CFLAGS) $(SDL_CFLAGS) -o $@ $(SRC) $(SDL_LIBS) $(WIN_LIBS)
 
 clean:
 	rm -f $(BIN)
