@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #  include <direct.h>
 #  include <windows.h>
+#  include <shlobj.h>
 #else
 #  include <dirent.h>
 #  include <fcntl.h>
@@ -37,7 +38,8 @@
 #define FIELD_SPECIALS 5
 #define FIELD_OVERRIDES 6
 #define FIELD_IMAGE 7
-#define FIELD_LAST FIELD_IMAGE
+#define FIELD_GPU 8
+#define FIELD_LAST FIELD_GPU
 
 typedef struct {
     char folder[1024];
@@ -48,6 +50,7 @@ typedef struct {
     char limit[16];
     char specials[512];
     char overrides[512];
+    char gpu[8];
 } Form;
 
 typedef struct {
@@ -74,6 +77,7 @@ typedef struct {
     Log log;
     int log_scroll;
     int focus;
+    int use_gpu;
 
     Child child;
     int running;
@@ -316,10 +320,38 @@ static int run_picker(const char *program, char *const argv[], char *out, size_t
 static int native_pick_folder(const char *initial, char *out, size_t size)
 {
 #ifdef _WIN32
+    /* The standard Windows folder picker (the Explorer dialog). */
+    BROWSEINFOA info;
+    LPITEMIDLIST pidl;
+    char buffer[1024];
+    HRESULT com;
+
     (void)initial;
-    (void)out;
-    (void)size;
-    return -1;
+    com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    memset(&info, 0, sizeof(info));
+    info.hwndOwner = NULL;
+    info.lpszTitle = "Choose the sound folder";
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    pidl = SHBrowseForFolderA(&info);
+    if (pidl == NULL) {
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+        return 0;
+    }
+    if (!SHGetPathFromIDListA(pidl, buffer)) {
+        CoTaskMemFree(pidl);
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+        return 0;
+    }
+    CoTaskMemFree(pidl);
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    snprintf(out, size, "%s", buffer);
+    return 1;
 #else
     char start[1024];
     char start_arg[1200];
@@ -358,10 +390,26 @@ static int native_pick_folder(const char *initial, char *out, size_t size)
 static int native_pick_file(const char *initial, char *out, size_t size)
 {
 #ifdef _WIN32
+    /* The standard Windows file picker (the Explorer dialog). */
+    OPENFILENAMEA ofn;
+    char buffer[1024];
+
     (void)initial;
-    (void)out;
-    (void)size;
-    return -1;
+    buffer[0] = '\0';
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = NULL;
+    ofn.lpstrFile = buffer;
+    ofn.nMaxFile = (DWORD)sizeof(buffer);
+    ofn.lpstrFilter = "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0All files\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = "Choose the image";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameA(&ofn)) {
+        return 0;
+    }
+    snprintf(out, size, "%s", buffer);
+    return 1;
 #else
     char start[1024];
     char start_arg[1200];
@@ -891,6 +939,8 @@ static void start_render(App *app)
     argv[count++] = app->form.overrides;
     argv[count++] = "--output-dir";
     argv[count++] = app->output_dir;
+    argv[count++] = "--gpu";
+    argv[count++] = app->use_gpu ? (app->form.gpu[0] != '\0' ? app->form.gpu : "0") : "cpu";
     argv[count] = NULL;
 
     join_path(log_path, sizeof(log_path), app->output_dir, ".pipeline.log");
@@ -910,6 +960,17 @@ static void start_render(App *app)
 }
 
 /* ----------------------------------------------------------------- form -- */
+
+/* A button that stays highlighted while it is the selected option. */
+static int encoder_toggle(Ui *ui, SDL_Rect rect, const char *label, int active)
+{
+    int clicked = ui_button(ui, rect, label, 1);
+    if (active) {
+        ui_frame(ui, rect, ui->accent);
+        ui_frame(ui, (SDL_Rect){rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2}, ui->accent);
+    }
+    return clicked;
+}
 
 static void draw_field(App *app, SDL_Rect rect, const char *label, int id,
                        char *buffer, size_t capacity, const char *placeholder)
@@ -1003,6 +1064,27 @@ static void draw_form(App *app)
             y += 2 * (row_h + gap + 18);
         }
 
+        {
+            int label_y = y + 18 - ui_line_h(ui->font) - 4;
+            SDL_Rect cpu_rect = {label_column, y + 18, 88, row_h};
+            SDL_Rect gpu_rect = {label_column + 94, y + 18, 88, row_h};
+            SDL_Rect gpu_field = {label_column + 94 + 88 + 110, y + 18, 60, row_h};
+
+            ui_text(ui, label_column, label_y, "ENCODER", ui->dim, ui->font);
+            ui_text(ui, gpu_field.x, label_y, "GPU", ui->dim, ui->font);
+            if (encoder_toggle(ui, cpu_rect, "CPU", !app->use_gpu)) {
+                app->use_gpu = 0;
+            }
+            if (encoder_toggle(ui, gpu_rect, "GPU", app->use_gpu)) {
+                app->use_gpu = 1;
+            }
+            if (ui_text_input(ui, FIELD_GPU, gpu_field, app->form.gpu,
+                              sizeof(app->form.gpu), &app->focus, "0")) {
+                app->use_gpu = 1;
+            }
+            y += row_h + gap + 18;
+        }
+
         ui_text(ui, PAD, y, "effects are picked at random among the 32 available", ui->dim, ui->font);
         y += 26;
     }
@@ -1047,6 +1129,7 @@ int main(int argc, char **argv)
     snprintf(app.form.length, sizeof(app.form.length), "1h");
     snprintf(app.form.events, sizeof(app.form.events), "100");
     snprintf(app.form.limit, sizeof(app.form.limit), "1");
+    snprintf(app.form.gpu, sizeof(app.form.gpu), "0");
     app.focus = -1;
     app.browser.selected = -1;
 
