@@ -10,6 +10,7 @@ import numpy as np
 import audio_io
 import effects
 import ffmpeg_tools
+import thumbnail
 import timeline
 from audio_io import CHANNELS, SAMPLE_RATE
 
@@ -48,6 +49,7 @@ class Renderer:
         self.workdir = None
         self.job_dir = None
         self.frame_path = None
+        self.thumb_path = None
         self.video_path = None
         self.records = []
         self.seed = 0
@@ -127,6 +129,7 @@ class Renderer:
 
         rep.progress(P_PREPARE_END, "preparing the image")
         self._prepare_image()
+        self._make_thumbnail()
 
         events_end = self._render_audio(plan, rng)
 
@@ -169,6 +172,26 @@ class Renderer:
         self.frame_path = target
         self.rep.debug("[image] %dx%d canvas, %dx%d image box" % (
             VIDEO_WIDTH, VIDEO_HEIGHT, IMAGE_BOX, IMAGE_BOX))
+
+    def _make_thumbnail(self):
+        """1920x1080 still next to the video; a failure is not fatal."""
+        slug = _slug(self.o.title.strip() or "video")
+        target = os.path.join(self.job_dir, "%s-thumbnail.png" % slug)
+        try:
+            self.thumb_path = thumbnail.build(
+                self.ffmpeg,
+                self.o.image,
+                getattr(self.o, "keywords", ""),
+                getattr(self.o, "text_color", thumbnail.DEFAULT_COLOR),
+                self.workdir,
+                target,
+                self.rep,
+            )
+        except Exception as error:  # noqa: BLE001 - the mp4 matters more
+            self.thumb_path = None
+            self.rep.warn("[thumb] the thumbnail could not be created (%s)" % error)
+            return
+        self.rep.debug("[thumb] %s" % self.thumb_path)
 
     def _render_audio(self, plan, rng):
         rep = self.rep
@@ -333,6 +356,9 @@ class Renderer:
         data = {
             "title": self.o.title.strip() or "untitled",
             "video": os.path.basename(output),
+            "thumbnail": os.path.basename(self.thumb_path) if self.thumb_path else None,
+            "thumbnail_keywords": getattr(self.o, "keywords", ""),
+            "thumbnail_text_color": getattr(self.o, "text_color", thumbnail.DEFAULT_COLOR),
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "requested_seconds": round(float(self.o.seconds), 3),
             "actual_seconds": round(float(total), 3),
